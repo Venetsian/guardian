@@ -1,5 +1,121 @@
 # WP-Guardian Changelog
 
+## v1.7.20 — a client can no longer write its own log events, or its own router commands (2026-11-18)
+
+Security release. Two flaws, both reachable by a remote client that never
+logs in. Upgrade all hosts; MikroTik-backend hosts first.
+
+### Text chosen by the client reached the RouterOS command line (MikroTik backend)
+
+The MikroTik backend sends one console line over ssh, and RouterOS runs it as
+a script. The block reason was pasted into `comment="..."` unchanged, and a
+reason contains text the remote client picks: the SSH user name, the Roundcube
+user name, the request path. One failed SSH login with a user name such as
+`x";/system/reboot;#` closed the string and added a command, which then ran
+with the Guardian account's rights. `INSTALL.md` told operators to create that
+account in group `full`.
+
+- Free text sent to the router is now reduced to `A-Z a-z 0-9` and
+  `space . _ : / @ ( ) = , + -`; every other character becomes `_`. A
+  whitelist, so it does not depend on RouterOS's escaping rules.
+- Addresses, subnets and timeout values are checked as whole strings before
+  they are used, in every call (`block`, `unblock`, `is_blocked` and the three
+  CIDR calls). A value that fails is refused and logged; nothing is sent.
+- `INSTALL.md` now creates a dedicated group with `ssh,read,write` instead of
+  `full`. **Existing MikroTik installs:** create the group and move the
+  account (commands in INSTALL.md, "MikroTik setup"), then check that a test
+  block still lands with `wp-guardian.py --test-backend`.
+
+The other backends pass the reason as a single argument to a local program
+(CSF) or do not pass it at all (firewalld, nftables, pfSense).
+
+### Log lines were matched by substring, so a client could forge them
+
+The SSH, mail and Roundcube detectors looked for a marker anywhere in a line
+(`Invalid user`, `Accepted password`, `sasl_method=`, `auth failed`) and took
+the first address-shaped token after it. But part of every such line is
+written by the other end of the connection:
+
+- sshd logs a client's malformed protocol banner verbatim, and the user name
+  it asked for;
+- Postfix logs the HELO argument and the envelope sender;
+- Dovecot logs the user name that was tried, before its own `rip=`;
+- Roundcube logs the login-form user name before, and the `X-Forwarded-For`
+  header after, the address it saw.
+
+With one TCP connection to the SSH port (no login, no key) a client could
+have any non-whitelisted address blocked, repeat it to escalate that address
+to a permanent block or five times to take out its /24, or mark its own
+address as authenticated and so skip the mail brute-force rules and the web
+tripwire rules for a day. Enough forged logins for one mailbox tripped the
+compromise response and disabled that mailbox.
+
+All three detectors now read a line the way the daemon wrote it
+(`modules/syslog_line.py`, new):
+
+1. the line must be a syslog record whose program tag is the daemon that
+   writes that message — `sshd` (also `sshd-session` / `sshd-auth`, OpenSSH
+   9.8+), `<syslog_name>/…/smtpd` and `<syslog_name>/…/qmgr` for Postfix,
+   `dovecot`;
+2. the message is matched from its first character, which only the daemon
+   writes;
+3. where a client-supplied field comes before the address (sshd's user name,
+   Dovecot's `user=<…>`), the address is taken from the daemon's own trailing
+   fields.
+
+Roundcube needed a different rule, because there the client controls text on
+both sides of the real address: a failed-login line that names more than one
+source address is dropped and logged (at most once a minute) rather than
+counted against any of them. No legitimate login produces such a line.
+
+`tools/backfill_maillog.py` uses the same parsers, so an old log replayed
+into `auth_sessions` is held to the same standard as the live one.
+
+Smaller things the stricter parsing fixes on the way:
+
+- a failed login of Postfix's own **outbound** client to a relay
+  (`postfix/smtp … SASL authentication failed; server relay[addr] said …`) was
+  counted as a brute-force attempt *by the relay's address*;
+- a sender address shaped like
+  `<"a>, size=1, nrcpt=1 (queue active)"@example.org>` could stand in for the
+  real size and recipient count of its own message in the outbound records;
+- `sasl_username=` was read with its trailing comma when Postfix also logged
+  `sasl_sender=`.
+
+### If the log is in a format Guardian cannot read
+
+Strict parsing must not fail silently: on a host whose rsyslog template is
+neither the traditional `Mon DD HH:MM:SS host tag[pid]: message` nor an
+RFC 3339 timestamp, the detector would run and see nothing. After 200
+unreadable lines in a row the mail and SSH detectors now log an error and send
+one Telegram alert.
+
+Checked before release against real logs: 314,000 lines of `/var/log/secure`
+on three hosts and 26,000 lines of `/var/log/maillog` on a web host (queue
+lines only) parse to exactly the same events as v1.7.19, with no unreadable
+line. The SASL, Dovecot and Roundcube shapes are covered by the test suite.
+On a mail host, `python3 tools/backfill_maillog.py --days 1 --dry-run` after
+the upgrade shows how many logins the new parsers recognise in your own log.
+
+### What this does not change
+
+- A **local** user can still call `syslog(3)` with any program tag and
+  message, and nothing that reads `/var/log/secure` or `/var/log/maillog` can
+  tell that line from a real one. See SECURITY.md.
+- Dovecot lines are read in the default `login_log_format_elements` order
+  (`user=<…>` before `rip=`) and under the default `dovecot` syslog tag. An
+  install that reordered the elements or renamed the instance will stop
+  matching; say so in an issue if you have one.
+- Roundcube is read from its own `errors.log` (or, with
+  `log_driver = syslog`, from records tagged `roundcube`).
+- IPv4 only, as before.
+
+Files: `modules/syslog_line.py` (new), `detectors/ssh.py`, `detectors/mail.py`,
+`detectors/roundcube.py`, `modules/outbound.py`, `backends/mikrotik.py`,
+`tools/backfill_maillog.py`, `INSTALL.md`, `SECURITY.md`,
+`tests/test_log_forgery.py` (new), `tests/test_mikrotik_injection.py` (new).
+No new config options, no schema change.
+
 ## v1.7.19 — subnet blocks end when they say they do, and repeat offenders come straight back (2026-10-08)
 
 ### Subnet blocks never expired on firewalld

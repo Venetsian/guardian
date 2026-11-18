@@ -1,13 +1,18 @@
 """Mail log detector — Postfix SMTP + Dovecot IMAP/POP3.
 
 v1.5: extracted from wp-guardian.py with no behavior change.
+v1.7.20: lines are read as syslog records and matched from the start of the
+message (modules/syslog_line.py), not by substring.
 """
 
-import re
 import logging
 
 from .base import HitTracker, is_guardian_disabled_client
-from modules.outbound import parse_qmgr, parse_submission
+from modules.syslog_line import (
+    FramingWatch, parse_syslog, is_postfix, is_dovecot,
+    parse_smtpd_auth_failure, parse_smtpd_auth_success, parse_qmgr_active,
+    parse_dovecot_login, DOVECOT_LOGIN,
+)
 
 
 class MailDetector:
@@ -31,6 +36,11 @@ class MailDetector:
 
         self.hits_smtp = HitTracker(self.time_window)
         self.hits_imap = HitTracker(self.time_window)
+
+        self._framing = FramingWatch(
+            'mail log', 'wp-guardian.mail',
+            notify=getattr(getattr(blocker, 'telegram', None), 'send', None),
+        )
 
     def _record_failure(self, username):
         """Feed the per-username failure counter used as compromise
@@ -72,116 +82,117 @@ class MailDetector:
                 )
 
     def process_line(self, line):
-        """Process a single maillog line."""
+        """Process a single maillog line.
 
+        Dispatches on the syslog program tag and matches each message from its
+        first character. The old substring tests ('sasl_method=' anywhere, the
+        first rip= anywhere) let a client write its own events: Postfix logs
+        the HELO argument and the envelope addresses, Dovecot the user name
+        that was tried. See modules/syslog_line.py.
+        """
+        parsed = parse_syslog(line)
+        if parsed is None:
+            self._framing.miss(line)
+            return
+        self._framing.hit()
+
+        tag, msg = parsed.tag, parsed.msg
+        if is_postfix(tag, 'smtpd'):
+            self._process_smtpd(msg)
+        elif is_dovecot(tag):
+            self._process_dovecot(msg)
+        elif self.outbound_tracker and is_postfix(tag, 'qmgr'):
+            self._process_qmgr(msg)
+
+    def _process_smtpd(self, msg):
         # SMTP failed auth
-        if 'authentication failed' in line.lower():
-            ip_match = re.search(r'unknown\[(\d+\.\d+\.\d+\.\d+)\]', line)
-            if not ip_match:
-                ip_match = re.search(r'\[(\d+\.\d+\.\d+\.\d+)\]', line)
-            if ip_match:
-                ip = ip_match.group(1)
-                if self.whitelist and self.whitelist.is_whitelisted(ip):
+        failure = parse_smtpd_auth_failure(msg)
+        if failure:
+            ip, username = failure
+            if self.whitelist and self.whitelist.is_whitelisted(ip):
+                return
+            # Username is best-effort on Postfix fail lines; only 3.8+ logs
+            # it on failure. Left blank when unavailable.
+            self._record_failure(username)
+            count = self.hits_smtp.add(ip)
+            if count >= self.smtp_threshold:
+                if self.db.is_ip_authenticated(ip, self.trust_duration):
+                    logging.getLogger('wp-guardian.mail').warning(
+                        f"Authenticated IP {ip} hit SMTP fail threshold ({count} in {self.time_window}s) — not blocking (likely misconfigured mail client)"
+                    )
+                    self.blocker.alert_trusted_skip(ip, 'smtp', count, self.time_window, username)
                     return
-                # Username is best-effort on Postfix fail lines; most configs
-                # don't log it on failure. Left blank when unavailable.
-                user_match = re.search(r'sasl_username=(\S+)', line)
-                username = user_match.group(1) if user_match else ''
-                self._record_failure(username)
-                count = self.hits_smtp.add(ip)
-                if count >= self.smtp_threshold:
-                    if self.db.is_ip_authenticated(ip, self.trust_duration):
-                        logging.getLogger('wp-guardian.mail').warning(
-                            f"Authenticated IP {ip} hit SMTP fail threshold ({count} in {self.time_window}s) — not blocking (likely misconfigured mail client)"
-                        )
-                        self.blocker.alert_trusted_skip(ip, 'smtp', count, self.time_window, username)
-                        return
-                    # Postfix rarely logs sasl_username on failure, so this only
-                    # catches the cases where it does. Dovecot below is reliable.
-                    if is_guardian_disabled_client(self.db, ip, username, 'smtp',
-                                                   'wp-guardian.mail'):
-                        self.blocker.alert_guardian_disabled_skip(
-                            ip, 'smtp', username, count, self.time_window)
-                        return
-                    self.blocker.block(ip, f"SMTP auth brute force ({count} in {self.time_window}s)",
-                                      service='smtp', username=username, rule='smtp_fail')
+                # Postfix rarely logs sasl_username on failure, so this only
+                # catches the cases where it does. Dovecot below is reliable.
+                if is_guardian_disabled_client(self.db, ip, username, 'smtp',
+                                               'wp-guardian.mail'):
+                    self.blocker.alert_guardian_disabled_skip(
+                        ip, 'smtp', username, count, self.time_window)
+                    return
+                self.blocker.block(ip, f"SMTP auth brute force ({count} in {self.time_window}s)",
+                                  service='smtp', username=username, rule='smtp_fail')
             return
 
-        # SMTP successful auth — record for geo tracking.
-        # Gated on `sasl_method=` which Postfix only logs on real successes
-        # (the auth failed case above has already returned, but this is
-        # defence-in-depth so the two paths agree with the backfill tool).
-        if 'sasl_method=' in line:
-            ip_match = re.search(r'client=[^,\s]*\[(\d+\.\d+\.\d+\.\d+)\]', line)
-            user_match = re.search(r'sasl_username=(\S+)', line)
-            if ip_match and user_match:
-                ip = ip_match.group(1)
-                username = user_match.group(1)
-                self._on_auth(ip, 'smtp', username)
-                # This line is also the ONLY place the queue ID is tied to an
-                # authenticated sender. Everything downstream — the qmgr line
-                # with the size and recipient count — is indistinguishable from
-                # inbound mail without it. The username string is reused
-                # verbatim (not re-parsed) so outbound_activity joins cleanly
-                # against auth_sessions and the compromise event.
-                if self.outbound_tracker:
-                    qid = parse_submission(line)
-                    if qid:
-                        self.outbound_tracker.note_submission(qid, username, ip)
-            return
+        # SMTP successful auth — record for geo tracking. Postfix writes
+        # `sasl_method=` only after SASL has succeeded, and the parser accepts
+        # it only in Postfix's own `<queue id>: client=...` message.
+        success = parse_smtpd_auth_success(msg)
+        if success:
+            qid, ip, username = success
+            self._on_auth(ip, 'smtp', username)
+            # This line is also the ONLY place the queue ID is tied to an
+            # authenticated sender. Everything downstream — the qmgr line
+            # with the size and recipient count — is indistinguishable from
+            # inbound mail without it. The username string is reused verbatim
+            # (not re-parsed) so outbound_activity joins cleanly against
+            # auth_sessions and the compromise event.
+            if self.outbound_tracker and qid:
+                self.outbound_tracker.note_submission(qid, username, ip)
 
-        # Dovecot failed auth (IMAP/POP3)
-        if 'auth failed' in line:
-            ip_match = re.search(r'rip=(\d+\.\d+\.\d+\.\d+)', line)
-            if ip_match:
-                ip = ip_match.group(1)
-                if self.whitelist and self.whitelist.is_whitelisted(ip):
-                    return
-                # Dovecot reliably logs user=<...> on failed auth lines.
-                user_match = re.search(r'user=<([^>]+)>', line)
-                username = user_match.group(1) if user_match else ''
-                self._record_failure(username)
-                count = self.hits_imap.add(ip)
-                if count >= self.imap_threshold:
-                    service = 'imap' if 'imap-login' in line else 'pop3'
-                    if self.db.is_ip_authenticated(ip, self.trust_duration):
-                        logging.getLogger('wp-guardian.mail').warning(
-                            f"Authenticated IP {ip} hit {service.upper()} fail threshold ({count} in {self.time_window}s) — not blocking (likely misconfigured mail client)"
-                        )
-                        self.blocker.alert_trusted_skip(ip, service, count, self.time_window, username)
-                        return
-                    if is_guardian_disabled_client(self.db, ip, username, service,
-                                                   'wp-guardian.mail'):
-                        self.blocker.alert_guardian_disabled_skip(
-                            ip, service, username, count, self.time_window)
-                        return
-                    rule = 'imap_fail' if service == 'imap' else 'pop3_fail'
-                    self.blocker.block(ip, f"{service.upper()} auth brute force ({count} in {self.time_window}s)",
-                                      service=service, username=username, rule=rule)
+    def _process_dovecot(self, msg):
+        event = parse_dovecot_login(msg)
+        if event is None:
             return
+        ip, username = event.ip, event.username
+        service = 'imap' if event.proc == 'imap-login' else 'pop3'
 
         # Dovecot successful auth — record for geo tracking
-        if 'Login: user=' in line:
-            ip_match = re.search(r'rip=(\d+\.\d+\.\d+\.\d+)', line)
-            user_match = re.search(r'user=<([^>]+)>', line)
-            if ip_match and user_match:
-                ip = ip_match.group(1)
-                username = user_match.group(1)
-                service = 'imap' if 'imap-login' in line else 'pop3'
+        if event.kind == DOVECOT_LOGIN:
+            if username:
                 self._on_auth(ip, service, username)
             return
 
+        # Dovecot failed auth (IMAP/POP3)
+        if self.whitelist and self.whitelist.is_whitelisted(ip):
+            return
+        # Dovecot reliably logs user=<...> on failed auth lines.
+        self._record_failure(username)
+        count = self.hits_imap.add(ip)
+        if count >= self.imap_threshold:
+            if self.db.is_ip_authenticated(ip, self.trust_duration):
+                logging.getLogger('wp-guardian.mail').warning(
+                    f"Authenticated IP {ip} hit {service.upper()} fail threshold ({count} in {self.time_window}s) — not blocking (likely misconfigured mail client)"
+                )
+                self.blocker.alert_trusted_skip(ip, service, count, self.time_window, username)
+                return
+            if is_guardian_disabled_client(self.db, ip, username, service,
+                                           'wp-guardian.mail'):
+                self.blocker.alert_guardian_disabled_skip(
+                    ip, service, username, count, self.time_window)
+                return
+            rule = 'imap_fail' if service == 'imap' else 'pop3_fail'
+            self.blocker.block(ip, f"{service.upper()} auth brute force ({count} in {self.time_window}s)",
+                              service=service, username=username, rule=rule)
+
+    def _process_qmgr(self, msg):
         # Queue manager — size and recipient count for a message (v1.7.15).
         #
-        # Runs last because it is the only branch that is not authentication,
-        # and because a qmgr line cannot match any branch above. It carries no
-        # sender identity of its own: qmgr logs inbound and outbound mail in
-        # exactly the same shape, so the tracker discards any queue ID it did
-        # not first see on an authenticated submission. Most lines reaching
-        # here on a real host are inbound and are correctly ignored.
-        if self.outbound_tracker and 'nrcpt=' in line:
-            parsed = parse_qmgr(line)
-            if parsed:
-                qid, size_bytes, nrcpt = parsed
-                self.outbound_tracker.note_delivery(qid, size_bytes, nrcpt)
-            return
+        # It carries no sender identity of its own: qmgr logs inbound and
+        # outbound mail in exactly the same shape, so the tracker discards any
+        # queue ID it did not first see on an authenticated submission. Most
+        # lines reaching here on a real host are inbound and are correctly
+        # ignored.
+        parsed = parse_qmgr_active(msg)
+        if parsed:
+            qid, size_bytes, nrcpt = parsed
+            self.outbound_tracker.note_delivery(qid, size_bytes, nrcpt)

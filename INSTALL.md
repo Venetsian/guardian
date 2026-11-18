@@ -119,12 +119,25 @@ Best for networks with a MikroTik router in front of the server. Blocks at the n
 
 **MikroTik setup:**
 
-1. Create a dedicated user on MikroTik:
+1. Create a dedicated group and user on MikroTik:
 
    Open WinBox or the MikroTik CLI and run:
 
    ```
-   /user add name=guardian group=full
+   /user group add name=wp-guardian policy=ssh,read,write
+   /user add name=guardian group=wp-guardian
+   ```
+
+   Guardian only logs in over SSH and edits firewall address lists and filter
+   rules, so it needs nothing beyond `ssh`, `read` and `write`. Do not use
+   group `full`: that account's key sits on the web server, and `full` would
+   let whoever takes the server reboot the router, add users and read its
+   secrets.
+
+   Installed before v1.7.20 with `group=full`? Create the group as above, then:
+
+   ```
+   /user set guardian group=wp-guardian
    ```
 
 2. Generate an SSH key pair on your server:

@@ -32,64 +32,53 @@ through exactly the same path.
 Python 3.6 compatible.
 """
 
-import re
 import time
 import logging
 
 from collections import OrderedDict
 
+from modules.syslog_line import (
+    parse_syslog, is_postfix, parse_smtpd_auth_success, parse_qmgr_active,
+)
+
 logger = logging.getLogger('wp-guardian.outbound')
 
 
-# `smtpd[65793]: 0F5B86C403F7: client=...`
-#
-# Anchored on `: client=` because that is the only smtpd line carrying the
-# sasl_username, and anchoring loosely would pick up queue IDs off cleanup and
-# bounce lines that say nothing about who authenticated.
-SUBMISSION_QID_RE = re.compile(r'\]:\s*([0-9A-Za-z]{4,24}):\s*client=')
-
-# `qmgr[4031830]: 4BAFB6C403F3: from=<x>, size=80933, nrcpt=1 (queue active)`
-#
-# qmgr's other line for a message is `<QID>: removed`, which carries no nrcpt
-# and therefore cannot match — one row per message, by construction.
-QMGR_RE = re.compile(
-    r'\]:\s*([0-9A-Za-z]{4,24}):\s*from=<([^>]*)>,\s*size=(\d+),\s*nrcpt=(\d+)'
-)
-
-# Postfix's placeholder when no queue file was ever created (rejects, most
-# NOQUEUE lines). It is alphanumeric and sits in the queue-ID position, so
-# without this it would be treated as one ID shared by every rejected message.
-NOT_A_QUEUE_ID = frozenset(['NOQUEUE'])
-
+# The two line shapes this module joins are parsed in modules/syslog_line.py
+# (v1.7.20), which is also what MailDetector uses on the live log. These two
+# helpers take a WHOLE syslog line and exist for the backfill tool.
 
 def parse_submission(line):
     """Queue ID from an authenticated smtpd line, or ''.
 
-    The caller has already established that the line is an auth success and
-    holds the username and IP — this only recovers the ID the existing parser
-    discarded.
+    The line must be Postfix smtpd's own `<queue id>: client=...,
+    sasl_method=..., sasl_username=...` message, not any line that merely
+    contains those words (a rejected client can put them in its HELO).
+    NOQUEUE is not a queue ID: it is alphanumeric and sits in the queue-ID
+    position, so it would otherwise become one ID shared by every rejected
+    message.
     """
-    match = SUBMISSION_QID_RE.search(line)
-    if not match:
+    parsed = parse_syslog(line)
+    if parsed is None or not is_postfix(parsed.tag, 'smtpd'):
         return ''
-    qid = match.group(1)
-    if qid in NOT_A_QUEUE_ID:
+    success = parse_smtpd_auth_success(parsed.msg)
+    if not success:
         return ''
-    return qid
+    return success[0]
 
 
 def parse_qmgr(line):
-    """(queue_id, size_bytes, nrcpt) from a qmgr active line, or None."""
-    match = QMGR_RE.search(line)
-    if not match:
+    """(queue_id, size_bytes, nrcpt) from a qmgr active line, or None.
+
+    qmgr's other line for a message is `<QID>: removed`, which carries no
+    nrcpt and therefore cannot match — one row per message, by construction.
+    size and nrcpt are read from the end of the line: the sender address in
+    front of them is the client's.
+    """
+    parsed = parse_syslog(line)
+    if parsed is None or not is_postfix(parsed.tag, 'qmgr'):
         return None
-    qid = match.group(1)
-    if qid in NOT_A_QUEUE_ID:
-        return None
-    try:
-        return (qid, int(match.group(3)), int(match.group(4)))
-    except (TypeError, ValueError):
-        return None
+    return parse_qmgr_active(parsed.msg)
 
 
 class OutboundTracker:

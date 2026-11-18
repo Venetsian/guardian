@@ -121,6 +121,16 @@ WP-Guardian doesn't replace the operator subscribing to:
   brute-force / scanning patterns and blocks the attackers, but
   doesn't patch the underlying RCE).
 - Insider threats from the operator account.
+- **Forged syslog lines from a local account.** Any local user or
+  web-application process can call `syslog(3)` with any program tag
+  and message, and a line written that way into `/var/log/secure` or
+  `/var/log/maillog` looks exactly like one from sshd, Postfix or
+  Dovecot. Since v1.7.20 a *remote* client can no longer put its own
+  events into those logs (the detectors check the program tag and
+  match each message from its start), but a tenant who can run code
+  on the host still can, and could use that to get an address
+  blocked or to mark one as authenticated. Telling the two apart
+  needs journald's trusted fields, which Guardian does not read.
 - Compromise of upstream package repositories (supply-chain attacks
   on the distro itself).
 - DDoS at the network layer (use a CDN / scrubbing service).

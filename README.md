@@ -482,6 +482,7 @@ All of the above is observable from Telegram once `commands_enabled = true`:
 │   ├── compromise.py       # CompromiseAction (block IPs + disable mailbox)
 │   ├── corroboration.py    # Abuse evidence that authorises enforcement (v1.7.12+)
 │   ├── outbound.py         # Queue-ID correlation for sent mail (v1.7.15+)
+│   ├── syslog_line.py      # Syslog framing + anchored sshd/Postfix/Dovecot parsers (v1.7.20+)
 │   ├── mail_schema.py      # Postfix/Dovecot schema auto-detection (v1.7.12+)
 │   ├── digest.py           # Hourly Telegram digest buffer
 │   ├── verbosity.py        # Per-rule alert routing
@@ -540,7 +541,9 @@ All of the above is observable from Telegram once `commands_enabled = true`:
 │   ├── test_compromise_action.py # Per-rule enforcement + provisional disables (v1.7.11+)
 │   ├── test_corroboration.py     # Fail-safe direction per abuse check (v1.7.12+)
 │   ├── test_mail_schema.py       # Schema detection refusals (v1.7.12+)
-│   └── test_outbound.py          # Queue-ID join + outbound signals (v1.7.15+)
+│   ├── test_outbound.py          # Queue-ID join + outbound signals (v1.7.15+)
+│   ├── test_log_forgery.py       # Client-written log text is never an event (v1.7.20+)
+│   └── test_mikrotik_injection.py # Client text never reaches RouterOS as syntax (v1.7.20+)
 ├── migrations/
 │   └── *.sql               # Database migrations (… 010_compromise_confirmed_at, 011_outbound_activity, 012_dry_run_tiers)
 ├── state/

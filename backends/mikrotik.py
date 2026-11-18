@@ -13,6 +13,45 @@ from backends.base import FirewallBackend
 logger = logging.getLogger('wp-guardian.mikrotik')
 
 
+# Everything this backend sends is one RouterOS console line, and RouterOS
+# reads it as a script: `;` ends a command, `"` ends a string, and inside a
+# string `$name` and `$[...]` are evaluated. Until v1.7.20 the block reason
+# went into comment="..." as it was, and a reason carries text the remote
+# client chose: the SSH user name, the Roundcube user name, the request path.
+# One failed SSH login as `x";/system/reboot;#` was enough to run a command
+# on the router with the Guardian account's rights.
+#
+# So nothing that did not come from this file or the config is sent unless it
+# passes one of these:
+
+# Free text (comments). A short whitelist rather than escaping: a character
+# that is not on it has no business in a firewall comment, and a whitelist
+# does not depend on getting RouterOS's escape rules exactly right.
+_ROS_TEXT_UNSAFE_RE = re.compile(r'[^A-Za-z0-9 ._:/@()=,+-]')
+
+_ROS_IP_RE = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}')
+_ROS_CIDR_RE = re.compile(r'(?:[0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
+# RouterOS time values: 24h, 30d, 1w2d, 1d00:00:00
+_ROS_TIME_RE = re.compile(r'[0-9A-Za-z:]{1,24}')
+
+
+def ros_text(value, limit=200):
+    """Reduce text to characters that mean nothing to the RouterOS parser."""
+    return _ROS_TEXT_UNSAFE_RE.sub('_', str(value))[:limit]
+
+
+def ros_is_ip(value):
+    return isinstance(value, str) and _ROS_IP_RE.fullmatch(value) is not None
+
+
+def ros_is_cidr(value):
+    return isinstance(value, str) and _ROS_CIDR_RE.fullmatch(value) is not None
+
+
+def ros_is_time(value):
+    return isinstance(value, str) and _ROS_TIME_RE.fullmatch(value) is not None
+
+
 class MikroTikBackend(FirewallBackend):
     """Firewall backend for MikroTik routers via SSH."""
 
@@ -131,6 +170,10 @@ class MikroTikBackend(FirewallBackend):
 
     def block(self, ip, tier, reason, service='web'):
         """Block an IP on MikroTik."""
+        if not ros_is_ip(ip):
+            logger.error(f"MikroTik: refusing to send a malformed address: {ip!r}")
+            return False
+
         # Safety checks
         if self.is_friendly(ip):
             logger.warning(f"Refusing to block friendly IP: {ip}")
@@ -143,19 +186,24 @@ class MikroTikBackend(FirewallBackend):
         # Determine list and timeout based on tier
         if tier == 1:
             list_name = self.list_tier1
-            timeout = f"timeout={self.tier1_timeout}"
+            ttl = self.tier1_timeout
         elif tier == 2:
             list_name = self.list_tier2
-            timeout = f"timeout={self.tier2_timeout}"
+            ttl = self.tier2_timeout
         else:
             list_name = self.list_tier3
-            timeout = ""  # No timeout = permanent
+            ttl = None  # No timeout = permanent
 
-        # Build comment
-        timestamp = time.strftime('%Y-%m-%d %H:%M')
-        comment = f"WPG-{service}: {reason} [{timestamp}]"
-        if len(comment) > 256:
-            comment = comment[:253] + "..."
+        if ttl is None:
+            timeout = ""
+        elif ros_is_time(ttl):
+            timeout = f"timeout={ttl}"
+        else:
+            logger.error(f"MikroTik: tier {tier} duration {ttl!r} is not a "
+                         f"RouterOS time value; not blocking {ip}")
+            return False
+
+        comment = self._comment('WPG', service, reason)
 
         # Execute block
         cmd = (f'/ip firewall address-list add list="{list_name}" '
@@ -169,8 +217,21 @@ class MikroTikBackend(FirewallBackend):
             logger.error(f"MikroTik BLOCK FAILED for {ip}")
             return False
 
+    @staticmethod
+    def _comment(prefix, service, reason):
+        """Address-list comment. `reason` and `service` are untrusted text."""
+        timestamp = time.strftime('%Y-%m-%d %H:%M')
+        comment = "{p}-{s}: {r} [{t}]".format(
+            p=prefix, s=ros_text(service, 24), r=ros_text(reason), t=timestamp)
+        if len(comment) > 256:
+            comment = comment[:253] + "..."
+        return comment
+
     def unblock(self, ip):
         """Remove an IP from all block lists."""
+        if not ros_is_ip(ip):
+            logger.error(f"MikroTik: refusing to send a malformed address: {ip!r}")
+            return False
         removed = False
         for list_name in [self.list_tier1, self.list_tier2, self.list_tier3]:
             result = self._ssh_command(
@@ -185,6 +246,8 @@ class MikroTikBackend(FirewallBackend):
 
     def is_blocked(self, ip):
         """Check if IP is already in any block list."""
+        if not ros_is_ip(ip):
+            return False
         for list_name in [self.list_tier1, self.list_tier2, self.list_tier3]:
             result = self._ssh_command(
                 f'/ip firewall address-list print count-only where list="{list_name}" address="{ip}"'
@@ -195,14 +258,19 @@ class MikroTikBackend(FirewallBackend):
 
     def block_cidr(self, subnet, reason, service='web', duration='30d'):
         """Block a CIDR subnet on MikroTik."""
+        if not ros_is_cidr(subnet):
+            logger.error(f"MikroTik: refusing to send a malformed subnet: {subnet!r}")
+            return False
+        if duration != 'permanent' and not ros_is_time(duration):
+            logger.error(f"MikroTik: duration {duration!r} is not a RouterOS "
+                         f"time value; not blocking {subnet}")
+            return False
+
         if self.is_friendly_subnet(subnet):
             logger.warning(f"Refusing to CIDR block {subnet} — contains friendly IPs")
             return False
 
-        timestamp = time.strftime('%Y-%m-%d %H:%M')
-        comment = f"WPG-CIDR-{service}: {reason} [{timestamp}]"
-        if len(comment) > 256:
-            comment = comment[:253] + "..."
+        comment = self._comment('WPG-CIDR', service, reason)
 
         timeout = f"timeout={duration}" if duration != 'permanent' else ""
 
@@ -219,6 +287,9 @@ class MikroTikBackend(FirewallBackend):
 
     def unblock_cidr(self, subnet):
         """Remove a CIDR subnet from the CIDR address list."""
+        if not ros_is_cidr(subnet):
+            logger.error(f"MikroTik: refusing to send a malformed subnet: {subnet!r}")
+            return False
         result = self._ssh_command(
             f'/ip firewall address-list remove [find where list="{self.list_cidr}" address="{subnet}"]'
         )
@@ -229,6 +300,8 @@ class MikroTikBackend(FirewallBackend):
 
     def is_cidr_blocked(self, subnet):
         """Check if a CIDR subnet is already in the CIDR block list."""
+        if not ros_is_cidr(subnet):
+            return False
         result = self._ssh_command(
             f'/ip firewall address-list print count-only where list="{self.list_cidr}" address="{subnet}"'
         )

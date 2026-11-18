@@ -47,18 +47,18 @@ from modules.geoip import GeoIPResolver  # noqa: E402
 from modules.outbound import (  # noqa: E402
     OutboundTracker, parse_qmgr, parse_submission,
 )
+from modules.syslog_line import (  # noqa: E402
+    parse_syslog, is_postfix, is_dovecot,
+    parse_smtpd_auth_success, parse_dovecot_login, DOVECOT_LOGIN,
+)
 
 
-# Postfix logs `sasl_method=` ONLY on successful SMTP auths — it's set after
-# SASL completes. Failed-auth lines contain `sasl_username=` too (the client's
-# attempted username) but NEVER `sasl_method=`. We require sasl_method= here
-# so we don't record every failed SMTP auth as a "success".
-SMTP_SUCCESS_RE = re.compile(
-    r'client=[^,\s]*\[(?P<ip>\d+\.\d+\.\d+\.\d+)\].*sasl_method=\S+.*sasl_username=(?P<user>\S+)'
-)
-IMAP_SUCCESS_RE = re.compile(
-    r'Login: user=<(?P<user>[^>]+)>.*rip=(?P<ip>\d+\.\d+\.\d+\.\d+)'
-)
+# The auth lines are parsed by modules/syslog_line.py, the same code the live
+# MailDetector uses (v1.7.20): a line counts only when the right daemon wrote
+# it and the message matches from its first character. The patterns that used
+# to live here searched the whole line, so a rejected client's HELO text in an
+# old log could be replayed into auth_sessions as a successful login.
+#
 # Syslog timestamp prefix: "Apr 14 15:11:15" (year not present — we assume
 # the log's mtime year, adjusted for log rotation edge cases).
 SYSLOG_TS_RE = re.compile(
@@ -199,6 +199,9 @@ def process_file(path, db, geoip, cutoff_ts, dry_run, stats,
     try:
         for line in fh:
             stats['lines'] += 1
+            # The parsers match to the end of the record; a stray CR from a
+            # log that passed through Windows must not be part of it.
+            line = line.rstrip('\r\n')
 
             ts = parse_syslog_timestamp(line, default_year)
             if ts is None:
@@ -210,22 +213,24 @@ def process_file(path, db, geoip, cutoff_ts, dry_run, stats,
             user = None
             service = None
 
-            # SMTP: gated on sasl_method= (only present on real successes).
-            # Extra belt-and-braces: skip any line that contains the
-            # string 'authentication failed' just in case a future Postfix
-            # variant logs sasl_method= on a failure path.
-            if 'sasl_method=' in line and 'authentication failed' not in line:
-                m = SMTP_SUCCESS_RE.search(line)
-                if m:
-                    ip = m.group('ip')
-                    user = m.group('user')
+            record = parse_syslog(line)
+            if record is None:
+                continue
+
+            # SMTP: Postfix writes sasl_method= only on a real success, in
+            # its own `<queue id>: client=...` message.
+            if is_postfix(record.tag, 'smtpd'):
+                success = parse_smtpd_auth_success(record.msg)
+                if success:
+                    ip = success[1]
+                    user = success[2]
                     service = 'smtp'
-            elif 'Login: user=' in line and 'dovecot' in line:
-                m = IMAP_SUCCESS_RE.search(line)
-                if m:
-                    ip = m.group('ip')
-                    user = m.group('user')
-                    service = 'imap' if 'imap-login' in line else 'pop3'
+            elif is_dovecot(record.tag):
+                event = parse_dovecot_login(record.msg)
+                if event and event.kind == DOVECOT_LOGIN and event.username:
+                    ip = event.ip
+                    user = event.username
+                    service = 'imap' if event.proc == 'imap-login' else 'pop3'
 
             # --- outbound correlation (v1.7.15) ---
             # Runs before the auth early-exit because a qmgr line carries no
