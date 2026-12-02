@@ -5,6 +5,7 @@ that has a "N hits in M seconds → block" rule.
 """
 
 import logging
+import threading
 import time
 from collections import defaultdict
 
@@ -56,32 +57,69 @@ def is_guardian_disabled_client(db, ip, username, service, logger_name):
 class HitTracker:
     """Tracks hit counts per IP within a sliding time window."""
 
-    def __init__(self, time_window=300):
+    def __init__(self, time_window=300, max_keys=0):
         self.time_window = time_window
+        # 0 = unbounded (every caller before v1.8.0). A positive cap is for
+        # trackers keyed by something the remote side chooses, such as a
+        # user name.
+        self.max_keys = max_keys
         self._hits = defaultdict(list)  # ip -> [timestamp, timestamp, ...]
+        # Shared by a tailer thread and the main loop's 5-minute sweep (and,
+        # for the corroboration counter, by two tailers): every method takes
+        # this lock, and nothing outside the class touches _hits.
+        self._lock = threading.Lock()
 
     def add(self, ip):
         """Record a hit and return current count within window."""
         now = time.time()
-        self._hits[ip].append(now)
-        cutoff = now - self.time_window
-        self._hits[ip] = [t for t in self._hits[ip] if t > cutoff]
-        return len(self._hits[ip])
+        with self._lock:
+            if self.max_keys and ip not in self._hits and len(self._hits) >= self.max_keys:
+                self._make_room()
+            cutoff = now - self.time_window
+            fresh = [t for t in self._hits.get(ip, ()) if t > cutoff]
+            fresh.append(now)
+            self._hits[ip] = fresh
+            return len(fresh)
 
     def get_count(self, ip):
-        """Get current hit count within window."""
-        now = time.time()
-        cutoff = now - self.time_window
-        self._hits[ip] = [t for t in self._hits[ip] if t > cutoff]
-        return len(self._hits[ip])
+        """Get current hit count within window (never creates a key)."""
+        cutoff = time.time() - self.time_window
+        with self._lock:
+            hits = self._hits.get(ip)
+            if hits is None:
+                return 0
+            fresh = [t for t in hits if t > cutoff]
+            self._hits[ip] = fresh
+            return len(fresh)
 
     def cleanup(self):
         """Remove stale entries."""
-        now = time.time()
-        cutoff = now - self.time_window
-        stale = [ip for ip, hits in self._hits.items() if not hits or hits[-1] < cutoff]
+        with self._lock:
+            self._cleanup_locked()
+
+    def _cleanup_locked(self):
+        cutoff = time.time() - self.time_window
+        stale = [ip for ip, hits in list(self._hits.items())
+                 if not hits or hits[-1] < cutoff]
         for ip in stale:
-            del self._hits[ip]
+            self._hits.pop(ip, None)
+
+    def _make_room(self):
+        """At the cap (lock held): drop expired keys, then the least recently
+        hit tenth."""
+        self._cleanup_locked()
+        if len(self._hits) < self.max_keys:
+            return
+        drop = max(1, self.max_keys // 10)
+        oldest = sorted(list(self._hits.items()),
+                        key=lambda kv: kv[1][-1] if kv[1] else 0)
+        for key, _hits in oldest[:drop]:
+            self._hits.pop(key, None)
+
+    def size(self):
+        """Number of keys currently held (for tests and diagnostics)."""
+        with self._lock:
+            return len(self._hits)
 
 
 def cleanup_trackers(*owners):

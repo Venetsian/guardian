@@ -110,11 +110,13 @@ login_isolation_browser_memory_days = 30
 # successfully logged in on ANY protocol within [auth_tracking] mail_trust_duration
 # is exempt from these thresholds (see [auth_tracking] below).
 smtp_auth_fail_threshold = 10
-smtp_nonexistent_user_threshold = 3
 
 # IMAP/POP3 module
 imap_auth_fail_threshold = 10
-imap_nonexistent_user_threshold = 3
+
+# (smtp_/imap_nonexistent_user_threshold were retired in v1.8.0: no code ever
+# read them. Failed logins against names that are not mailboxes are now judged
+# by [spray_detection] nonexistent_user_threshold.)
 
 # SSH module (most aggressive)
 ssh_fail_threshold = 3
@@ -338,13 +340,16 @@ digest_max_events = 50
 # You can also tune this live from Telegram: /verbosity <rule> <level>
 #
 # Always-immediate (cannot be muted, regardless of setting):
-#   compromise, cidr, block_failed, and any tier-3 block
+#   compromise, cidr, block_failed, spray_success, and any tier-3 block
 #
 # Hardcoded defaults:
 #   Web      — wp_login, xmlrpc, tripwire, instant, structural, suspicious,
 #              login_isolation       → immediate
 #              php_scan, general_404, author_enum  → silent
 #   Mail     — smtp_fail, imap_fail, pop3_fail, roundcube  → immediate
+#   Spray    — spray_unknown_user, spray_multi_user, spray_target → digest
+#              spray_success (new IP logged in to a sprayed mailbox) → immediate,
+#              cannot be muted
 #   SSH      — ssh_fail, ssh_invalid                        → immediate
 #   Meta     — trusted_skip (mail-client heads-up)          → immediate
 #
@@ -696,6 +701,78 @@ behavioral_content_length_pct = 80
 # /admin/login, /admin/index.php).
 universal_paths =
 
+[spray_detection]
+# Distributed password-spray defence for mail (v1.8.0).
+#
+# Thousands of addresses each try one or two passwords, so no per-IP counter
+# ever fires. The failed-login lines name the account that was tried, so this
+# detector asks three questions the per-IP counters cannot:
+#
+#   spray_unknown_user  an IP keeps failing against names that are not mailboxes
+#   spray_multi_user    an IP fails against many different names
+#   spray_target        an IP fails against a mailbox that many OTHER IPs are
+#                       failing against right now (a "sprayed" mailbox)
+#
+# and one that only alerts, immediately and unmutably:
+#
+#   spray_success       a never-seen IP logged in to a sprayed mailbox
+#
+# It blocks IPs. It NEVER locks or disables a mailbox: failed logins are
+# written by the attacker, so a rule that locked on them would be a free
+# denial of service against your own customers.
+#
+# Exempt before anything is counted: whitelisted IPs, an IP that logged in
+# anywhere within [auth_tracking] mail_trust_duration, an IP that logged in as
+# THIS name within known_ip_days, and the mailbox Guardian itself disabled.
+#
+# The rules that need to know whether a name is a mailbox read the list from
+# [mail_backend] (SELECT on the email column only). With no mail backend, or
+# when the read fails, those rules are skipped: no list means no block.
+#
+# enabled = false is zero behaviour change.
+enabled = false
+
+# observe: log "WOULD-BLOCK ip=... rule=..." and count per rule (daily summary),
+#          never call the firewall. Run this for a week first.
+# enforce: block through the normal tiers (24h, 30d, permanent).
+mode = observe
+
+# A mailbox is "sprayed" once this many distinct IPs failed against it within
+# user_window seconds; it stays sprayed for spray_hold seconds after the last
+# qualifying failure.
+user_window = 21600
+user_distinct_ips_threshold = 10
+spray_hold = 21600
+
+# spray_target: failures from one IP against a sprayed mailbox before it is
+# blocked. 1 blocks on the first failure (hosts under a real spray use this:
+# an owner's brand-new device with a typo is blocked for 24h while the mailbox
+# is being sprayed). 2 is gentler, and the other two rules carry more.
+sprayed_ip_threshold = 2
+
+# spray_multi_user: distinct usernames one IP may fail against in ip_window.
+ip_window = 86400
+ip_distinct_users_threshold = 3
+
+# spray_unknown_user: failures against names that are not mailboxes (this
+# replaces the retired [thresholds] *_nonexistent_user_threshold keys).
+nonexistent_user_threshold = 2
+
+# true: a login name without an "@" can never be a mailbox here, so it counts
+# as nonexistent without consulting the mailbox list. Set it when every login
+# on this host is a full address. false: a bare name counts as a mailbox when
+# its local part matches one (hosts with a Dovecot default realm).
+require_full_address = false
+
+# How far back a successful login makes an IP the "owner" of a name. Keep it
+# at or below the auth_sessions retention.
+known_ip_days = 90
+
+# How long the mailbox list is cached, and how many names are tracked at once
+# (memory bound; the least recently seen are dropped first).
+mailbox_cache_seconds = 600
+max_tracked_users = 20000
+
 [mail_backend]
 # Integration with the mail server's MariaDB, so CompromiseAction
 # can disable compromised mailboxes automatically.
@@ -724,6 +801,36 @@ universal_paths =
 # For password_reset recipes (cyberpanel):
 #   GRANT SELECT (email, password), UPDATE (password)
 #     ON cyberpanel.e_users TO 'wp_guardian'@'localhost';
+#
+# ---------------------------------------------------------------------------
+# PREFERRED where your schema has a login-only switch: lock_column (v1.8.0)
+# ---------------------------------------------------------------------------
+# WARNING about toggle_enabled: on a Postfix/Dovecot virtual_users schema,
+# enabled = 0 is a DELIVERY switch, not a login switch. Postfix's mailbox map
+# and Dovecot's user_query both filter on it, so a disabled address becomes an
+# unknown recipient and mail sent to it BOUNCES for as long as it is disabled.
+#
+# If your schema has a column that only stops logins (NULL = open, any value =
+# locked; Dovecot's password_query then says AND <column> IS NULL), name it:
+#
+#   lock_column = login_lock
+#   lock_value = security
+#
+# Disable then runs  UPDATE .. SET <lock_column> = '<lock_value>' WHERE email = ..
+# AND <lock_column> IS NULL  and enable runs  SET <lock_column> = NULL WHERE
+# email = .. AND <lock_column> = '<lock_value>'. So a lock someone else set
+# (for example 'nonpayment') is never overwritten or lifted, and enabled_column
+# is never touched in this mode.
+#
+# A lock does not end sessions that are already open. After a successful lock
+# Guardian runs kick_command (an argument list, no shell, {email} replaced per
+# argument; empty = no kick). A failure to kick is logged, never fatal.
+#
+#   kick_command = doveadm kick {email}
+#
+# Grant for lock mode (the UPDATE on enabled is not needed, revoke it):
+#   GRANT SELECT (email, enabled, <lock_column>), UPDATE (<lock_column>)
+#     ON <database>.<table> TO 'wp_guardian'@'localhost';
 #
 # ---------------------------------------------------------------------------
 # OPTIONAL — alias / forwarding table (read-only)
@@ -792,6 +899,10 @@ password =
 # email_column = email
 # enabled_column = enabled
 # password_column = password
+# Lock mode (see above); setting lock_column replaces enabled_column:
+# lock_column = login_lock
+# lock_value = security
+# kick_command = doveadm kick {email}
 
 [posture]
 # Posture-audit + host-health module (task #122).

@@ -1029,6 +1029,29 @@ emit("DET_MAILDIR", "maildir_template")
         read -r -p "  Press Enter when done..."
     fi
 
+    # --- Mail spray detection (v1.8.0) — only where a mail server logs ---
+    SPRAY_ENABLED="false"
+    MAIL_LOG_PATH=$(python3 -c "
+import configparser
+c = configparser.ConfigParser()
+c.read('${INSTALL_DIR}/wp-guardian.conf.example')
+print(c.get('log_paths', 'mail_log', fallback='/var/log/maillog'))
+" 2>/dev/null || echo "/var/log/maillog")
+    if [[ -f "${MAIL_LOG_PATH:-/var/log/maillog}" || -f /var/log/mail.log ]]; then
+        echo ""
+        echo -e "${BOLD}  Mail spray detection (v1.8.0)${NC}"
+        echo "  Blocks IPs that spray many mailbox names, or the same mailbox from"
+        echo "  many IPs, which the per-IP counters cannot see. It never locks or"
+        echo "  disables a mailbox. Starts in OBSERVE mode: it only logs WOULD-BLOCK"
+        echo "  lines and counts them in the daily summary. After a clean week set"
+        echo "  [spray_detection] mode = enforce. Its mailbox-existence rules need the"
+        echo "  mail backend above (SELECT on the email column); without it they are"
+        echo "  skipped and only the multi-username rule runs."
+        if ask_yn "  Enable mail spray detection (observe mode)?" "n"; then
+            SPRAY_ENABLED="true"
+        fi
+    fi
+
     # --- Profile (v1.4+) ---
     echo ""
     echo -e "${BOLD}  Threshold Profile (v1.4+)${NC}"
@@ -1140,6 +1163,11 @@ emit("DET_MAILDIR", "maildir_template")
     # v1.5 — POST-flood detector
     if [[ "${POST_FLOOD_ENABLED:-false}" == "true" ]]; then
         sed -i "/^\[post_flood\]/,/^\[/ s|^enabled *=.*|enabled = true|" "${INSTALL_DIR}/wp-guardian.conf" 2>/dev/null || true
+    fi
+
+    # v1.8.0 — mail spray detection (mode stays observe)
+    if [[ "${SPRAY_ENABLED:-false}" == "true" ]]; then
+        sed -i "/^\[spray_detection\]/,/^\[/ s|^enabled *=.*|enabled = true|" "${INSTALL_DIR}/wp-guardian.conf" 2>/dev/null || true
     fi
 
     # v1.6 — /tmp cleanup

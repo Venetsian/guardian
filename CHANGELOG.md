@@ -1,5 +1,126 @@
 # WP-Guardian Changelog
 
+## v1.8.0 — a distributed password spray is now visible, and a mailbox lock no longer bounces mail (2026-12-02)
+
+Feature release; one opt-in detector, one opt-in mailbox mode, two fixes.
+Nothing changes on an install that sets no new option except the two fixes.
+
+### Mail password-spray detector (new, off by default)
+
+The shape of the incident: on one mail host, about 11,000 failed SMTP logins
+in a day from about 2,900 addresses, against about 280 names. Fewer than one
+address in a hundred reached the per-IP threshold (5 to 10 failures in 5
+minutes) and was blocked; most tried a name once or twice, and the most
+targeted real mailbox took hundreds of attempts from hundreds of different
+addresses, one every couple of minutes. No per-IP counter can see that.
+
+What every attempt does leave is the account name it tried (Postfix
+`sasl_username=`, Dovecot `user=<...>`, the Roundcube login form), so
+`SprayDetector` (`detectors/spray.py`) counts failures per name and per IP and
+blocks the IP, through the normal tiers, Telegram routing and CIDR
+aggregation:
+
+- `spray_unknown_user` - an IP with `nonexistent_user_threshold` (2) failures
+  against names that are not mailboxes here (or, with `require_full_address`,
+  names without an `@`). About two thirds of the attempts in the incident
+  were against names that do not exist.
+- `spray_multi_user` - an IP failing against `ip_distinct_users_threshold` (3)
+  different names within `ip_window` (24 h).
+- `spray_target` - an IP with `sprayed_ip_threshold` failures against a
+  *sprayed* mailbox: one that `user_distinct_ips_threshold` (10) different IPs
+  failed against within `user_window` (6 h). It stays sprayed for `spray_hold`.
+- `spray_success` - alert only: a never-seen IP logged in to a sprayed
+  mailbox. Immediate and cannot be muted.
+
+Design rules, each of them tested:
+
+- **It blocks IPs, never mailboxes.** Failed logins are written by the
+  attacker; a rule that locked a mailbox on them would be a free denial of
+  service against your own customers.
+- **An exempt failure counts for nothing**, not even toward "sprayed":
+  whitelisted IPs (the whitelist bypass still runs before any counter), an IP
+  that authenticated anywhere within `mail_trust_duration`, an IP that logged
+  in as *this* name within `known_ip_days` (90), and the mailbox Guardian
+  itself disabled. A check that errors counts as exempt.
+- **No mailbox list, no existence rules.** The list is read through
+  `[mail_backend]` (new `MailBackend.list_mailboxes()`, a `SELECT` on the
+  email column, cached `mailbox_cache_seconds`). With no mail backend, a failed
+  read or an empty result, `spray_unknown_user` and `spray_target` are skipped
+  and nothing is blocked on their account. `spray_multi_user` does not need it.
+- **`mode = observe` is the default.** It logs `WOULD-BLOCK ip=... rule=...`,
+  counts per rule and never calls the firewall. Run it for a week, check that
+  no would-be-blocked address ever logged in, then set `mode = enforce`.
+- Memory is bounded (`max_tracked_users`, least recently seen dropped first)
+  and swept every five minutes. The daily Telegram summary gains the sprayed
+  mailboxes and the per-rule block / would-block counts.
+- `sprayed_ip_threshold` defaults to 2. A host under a real spray should set
+  it to 1: it blocks an unknown IP on its first failure against a sprayed
+  mailbox, at the price of blocking an owner's brand-new device with a typo for
+  24 h while that mailbox is being sprayed.
+
+### Mailbox lock column (new, opt-in)
+
+The mailbox disable used `enabled = 0`. On a Postfix/Dovecot `virtual_users`
+schema that is a delivery switch, not a login switch: Postfix's mailbox map and
+Dovecot's `user_query` both filter on it, so a disabled address becomes an
+unknown recipient and mail to it bounces for as long as it stays disabled.
+
+`[mail_backend] lock_column` and `lock_value` select a login-only column
+instead. Disable is `UPDATE .. SET <lock_column> = <lock_value> WHERE email =
+.. AND <lock_column> IS NULL`; enable is `SET <lock_column> = NULL WHERE email
+= .. AND <lock_column> = <lock_value>`. A lock someone else set (a billing
+lock, say) is never overwritten and never lifted, and `enabled_column` is not
+touched. After a successful lock `kick_command` (default `doveadm kick
+{email}`, an argument list run without a shell) ends open IMAP sessions, which
+a lock alone does not; a failure to kick is logged and not fatal. The
+`mailbox_actions` audit row now names the method used. Grant for this mode:
+`GRANT SELECT (email, enabled, <lock_column>), UPDATE (<lock_column>)`.
+
+### Fixed
+
+- **The corroboration failure counter was never swept.** `cleanup_trackers()`
+  only visits trackers on a log detector, and `AbuseCorroborator._failures`
+  lives elsewhere, so every user name ever failed stayed in memory for the life
+  of the process; a spray of random names grew it without bound. It is now
+  swept in the five-minute tick and capped at 20,000 names (`HitTracker` gained
+  an optional `max_keys`).
+- **Two dead config keys retired.** `[thresholds] smtp_nonexistent_user_threshold`
+  and `imap_nonexistent_user_threshold` were read by no code. They are gone
+  from the example; `tools/config-upgrade.py` reports them in an existing
+  config and removes them (backup `wp-guardian.conf.pre-retire.bak`) instead of
+  copying the number into a live rule. The rule they implied is
+  `[spray_detection] nonexistent_user_threshold`.
+
+### New config
+
+- `[spray_detection]` - `enabled`, `mode`, `user_window`,
+  `user_distinct_ips_threshold`, `spray_hold`, `sprayed_ip_threshold`,
+  `ip_window`, `ip_distinct_users_threshold`, `nonexistent_user_threshold`,
+  `require_full_address`, `known_ip_days`, `mailbox_cache_seconds`,
+  `max_tracked_users`
+- `[mail_backend]` - `lock_column`, `lock_value`, `kick_command` (all optional,
+  shipped commented out)
+- `[telegram.rules]` - new rule ids `spray_unknown_user`, `spray_multi_user`,
+  `spray_target` (default `digest`) and `spray_success` (immediate, always)
+
+### Upgrading
+
+`git pull && sudo bash update.sh`; the config upgrade adds `[spray_detection]`
+(disabled) and removes the two retired keys. To turn it on, in
+`wp-guardian.conf`: `[spray_detection] enabled = true` (mode stays `observe`),
+restart, watch `journalctl -u wp-guardian | grep WOULD-BLOCK`, then
+`mode = enforce`. For the lock mode set `lock_column` / `lock_value` and change
+the grant as above.
+
+### Files changed
+
+`detectors/spray.py` (new), `detectors/mail.py`, `detectors/roundcube.py`,
+`detectors/base.py`, `detectors/__init__.py`, `modules/mail_backend.py`,
+`modules/corroboration.py`, `modules/compromise.py`, `modules/database.py`,
+`modules/verbosity.py`, `actions/telegram.py`, `wp-guardian.py`,
+`tools/config-upgrade.py`, `install.sh`, `wp-guardian.conf.example`,
+`tests/test_spray.py` (new), `README.md`, `VERSION`.
+
 ## v1.7.20 — a client can no longer write its own log events, or its own router commands (2026-11-18)
 
 Security release. Two flaws, both reachable by a remote client that never

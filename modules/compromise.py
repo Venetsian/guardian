@@ -372,13 +372,19 @@ class CompromiseAction:
 
     def _disable_mailbox(self, username, event_id, actor):
         """Call mail_backend.disable_mailbox and record the audit row."""
+        # The audit row names the method (v1.8.0): "enabled = 0" and a login
+        # lock behave differently for inbound mail, and the row is what the
+        # operator reads afterwards.
+        method = getattr(self.mail_backend, 'method_label', '')
+        reason = "compromise event {i}{m}".format(
+            i=event_id, m=" ({m})".format(m=method) if isinstance(method, str) and method else '')
         try:
             changed = self.mail_backend.disable_mailbox(username)
             self.db.insert_mailbox_action(
                 username=username,
                 action='disable',
                 actor=actor,
-                reason="compromise event {i}".format(i=event_id),
+                reason=reason,
                 related_compromise_id=event_id,
                 success=True,
             )
@@ -394,7 +400,7 @@ class CompromiseAction:
                 username=username,
                 action='disable',
                 actor=actor,
-                reason="compromise event {i}".format(i=event_id),
+                reason=reason,
                 related_compromise_id=event_id,
                 success=False,
                 error_message=str(e),

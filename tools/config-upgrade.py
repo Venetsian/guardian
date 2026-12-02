@@ -346,6 +346,64 @@ def find_missing(example_conf, live_conf):
     return missing_sections, missing_keys
 
 
+# Keys that no code ever read, retired in v1.8.0 (section, key) -> note.
+# They stay in old live configs as dead weight that looks like a tuning knob.
+RETIRED_KEYS = {
+    ('thresholds', 'smtp_nonexistent_user_threshold'):
+        'never read by any detector; the live rule is [spray_detection] '
+        'nonexistent_user_threshold',
+    ('thresholds', 'imap_nonexistent_user_threshold'):
+        'never read by any detector; the live rule is [spray_detection] '
+        'nonexistent_user_threshold',
+}
+
+
+def find_retired(live_conf):
+    """Retired keys still present in the live config: [(section, key, value)]."""
+    found = []
+    for (section, key), _note in sorted(RETIRED_KEYS.items()):
+        if live_conf.has_option(section, key):
+            found.append((section, key, live_conf.get(section, key)))
+    return found
+
+
+def print_retired(retired):
+    print_warn('Retired config keys found (they have never had any effect):')
+    for section, key, value in retired:
+        print('    [{s}] {k} = {v}  -- {n}'.format(
+            s=section, k=key, v=value, n=RETIRED_KEYS[(section, key)]))
+    print('')
+
+
+def retire_keys(live_path, retired):
+    """Remove the retired key lines from the live config (backed up first).
+
+    The values are dropped, not carried over: a number nothing ever read is
+    not a decision, and copying it into a live blocking rule would turn it
+    into one. Set [spray_detection] nonexistent_user_threshold by hand if the
+    old value was deliberate.
+    """
+    drop = set((s, k) for s, k, _v in retired)
+    backup_path = live_path + '.pre-retire.bak'
+    shutil.copy2(live_path, backup_path)
+    with open(live_path, 'r') as f:
+        lines = f.read().split('\n')
+    section = None
+    kept = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('[') and ']' in stripped:
+            section = stripped.split(']')[0].lstrip('[').strip()
+        elif section and '=' in stripped and not stripped.startswith(('#', ';')):
+            if (section, stripped.split('=', 1)[0].strip()) in drop:
+                continue
+        kept.append(line)
+    with open(live_path, 'w') as f:
+        f.write('\n'.join(kept))
+    print_ok('Removed {n} retired key(s); backup: {b}'.format(
+        n=len(drop), b=os.path.basename(backup_path)))
+
+
 def print_diff(missing_sections, missing_keys):
     """Print a human-readable diff summary."""
     if not missing_sections and not missing_keys:
@@ -822,6 +880,13 @@ def main():
     # Show what's new
     if not args.quiet and not args.diff_only:
         show_whats_new(base_dir)
+
+    # Retired keys (v1.8.0): report always, remove unless --diff-only
+    retired = find_retired(live_conf)
+    if retired:
+        print_retired(retired)
+        if not args.diff_only:
+            retire_keys(live_path, retired)
 
     # Compute diff
     missing_sections, missing_keys = find_missing(example_conf, live_conf)

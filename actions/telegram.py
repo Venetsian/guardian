@@ -331,4 +331,9 @@ class TelegramAlerter:
             f"Auth sessions today: {stats.get('auth_sessions_today', 0)}\n"
             f"Active tripwires: {stats.get('tripwire_count', 0)}"
         )
+        # Spray-detection lines (v1.8.0): pre-formatted by the detector, which
+        # also HTML-escapes the mailbox names.
+        spray_text = stats.get('spray_text', '')
+        if spray_text:
+            msg += "\n" + spray_text
         self.send(msg, priority='INFO')

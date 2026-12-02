@@ -25,7 +25,7 @@ from modules.database import GuardianDB
 from modules.whitelist import WhitelistManager
 from modules.blocker import Blocker
 from modules.geoip import GeoIPResolver
-from modules.mail_backend import MailBackend
+from modules.mail_backend import MailBackend, record_cli_mailbox_action
 from modules.compromise import CompromiseAction
 from modules.corroboration import AbuseCorroborator
 from modules.outbound import OutboundTracker
@@ -41,6 +41,7 @@ from detectors import (
     RoundcubeDetector,
     DistributedAuthDetector,
     PostFloodDetector,
+    SprayDetector,
 )
 
 
@@ -319,6 +320,19 @@ class Guardian:
         except Exception as e:
             self.logger.error(f"AbuseCorroborator init failed: {e}")
             self.corroborator = None
+
+        # Mail password-spray detector (v1.8.0). Off unless
+        # [spray_detection] enabled = true; in observe mode it never blocks.
+        # Reads the mailbox list through the mail backend and is handed to the
+        # mail and Roundcube detectors, which feed it.
+        try:
+            self.spray_detector = SprayDetector(
+                self.config, self.blocker, self.db, self.mail_backend,
+                whitelist=self.whitelist
+            )
+        except Exception as e:
+            self.logger.error(f"SprayDetector init failed: {e}")
+            self.spray_detector = None
 
         # Outbound send correlation — feeds the payload-phase corroboration
         # checks. Holds the short-lived queue-ID map that ties an
@@ -644,6 +658,7 @@ class Guardian:
                 distributed_auth_detector=self.distributed_auth_detector,
                 corroborator=self.corroborator,
                 outbound_tracker=self.outbound_tracker,
+                spray_detector=self.spray_detector,
             )
             mail_tailer = LogTailer([mail_log], mail_detector, name='mail')
             mail_tailer.start()
@@ -673,7 +688,8 @@ class Guardian:
         if os.path.exists(roundcube_log):
             rc_detector = RoundcubeDetector(self.config, self.blocker, self.db,
                                             self.whitelist,
-                                            corroborator=self.corroborator)
+                                            corroborator=self.corroborator,
+                                            spray_detector=self.spray_detector)
             rc_tailer = LogTailer([roundcube_log], rc_detector, name='roundcube')
             rc_tailer.start()
             self.tailers.append(rc_tailer)
@@ -801,6 +817,12 @@ class Guardian:
                 if now - last_summary > summary_interval:
                     try:
                         stats = self.db.get_stats()
+                        if self.spray_detector is not None:
+                            stats = dict(stats)
+                            spray = self.spray_detector.summary()
+                            if spray:
+                                self.logger.info(f"Spray summary: {spray}")
+                                stats['spray_text'] = self.spray_detector.format_summary(spray)
                         self.telegram.alert_daily_summary(stats)
                         self.logger.info(f"Daily stats: {dict(stats)}")
                     except Exception as e:
@@ -814,6 +836,12 @@ class Guardian:
                             cleanup_trackers(getattr(tailer, 'detector', None))
                         if self.post_flood_detector is not None:
                             self.post_flood_detector.cleanup()
+                        # Not on a tailer's detector, so cleanup_trackers()
+                        # never reaches them (v1.8.0).
+                        if self.spray_detector is not None:
+                            self.spray_detector.cleanup()
+                        if self.corroborator is not None:
+                            self.corroborator.cleanup()
                     except Exception as e:
                         self.logger.error(f"Tracker cleanup failed: {e}")
                     last_tracker_cleanup = now
@@ -2097,23 +2125,18 @@ def main():
         try:
             changed = guardian.mail_backend.disable_mailbox(username)
             # password_reset strategy records its own action (with hash);
-            # toggle_enabled needs a separate record
-            if guardian.mail_backend.disable_strategy == 'toggle_enabled':
-                guardian.db.insert_mailbox_action(
-                    username=username, action='disable', actor='cli',
-                    reason=args.reason or 'manual CLI disable',
-                    success=True,
-                )
+            # toggle_enabled and lock_column need a separate record
+            record_cli_mailbox_action(
+                guardian.db, guardian.mail_backend, username, 'disable',
+                args.reason or 'manual CLI disable')
             if changed:
                 print(f"Disabled mailbox: {username}")
             else:
                 print(f"Mailbox already disabled or not found: {username}")
         except Exception as e:
-            guardian.db.insert_mailbox_action(
-                username=username, action='disable', actor='cli',
-                reason=args.reason or 'manual CLI disable',
-                success=False, error_message=str(e),
-            )
+            record_cli_mailbox_action(
+                guardian.db, guardian.mail_backend, username, 'disable',
+                args.reason or 'manual CLI disable', success=False, error=str(e))
             print(f"Failed to disable {username}: {e}")
         return
 
@@ -2131,22 +2154,17 @@ def main():
             return
         try:
             changed = guardian.mail_backend.enable_mailbox(username)
-            if guardian.mail_backend.disable_strategy == 'toggle_enabled':
-                guardian.db.insert_mailbox_action(
-                    username=username, action='enable', actor='cli',
-                    reason=args.reason or 'manual CLI enable',
-                    success=True,
-                )
+            record_cli_mailbox_action(
+                guardian.db, guardian.mail_backend, username, 'enable',
+                args.reason or 'manual CLI enable')
             if changed:
                 print(f"Enabled mailbox: {username}")
             else:
                 print(f"Mailbox already enabled or not found: {username}")
         except Exception as e:
-            guardian.db.insert_mailbox_action(
-                username=username, action='enable', actor='cli',
-                reason=args.reason or 'manual CLI enable',
-                success=False, error_message=str(e),
-            )
+            record_cli_mailbox_action(
+                guardian.db, guardian.mail_backend, username, 'enable',
+                args.reason or 'manual CLI enable', success=False, error=str(e))
             print(f"Failed to enable {username}: {e}")
         return
 

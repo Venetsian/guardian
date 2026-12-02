@@ -20,7 +20,7 @@ class MailDetector:
 
     def __init__(self, config, blocker, db, whitelist=None,
                  geoip=None, distributed_auth_detector=None,
-                 corroborator=None, outbound_tracker=None):
+                 corroborator=None, outbound_tracker=None, spray_detector=None):
         self.blocker = blocker
         self.db = db
         self.whitelist = whitelist
@@ -28,6 +28,7 @@ class MailDetector:
         self.distributed_auth_detector = distributed_auth_detector
         self.corroborator = corroborator
         self.outbound_tracker = outbound_tracker
+        self.spray_detector = spray_detector
         self.time_window = config.getint('thresholds', 'time_window', fallback=300)
 
         self.smtp_threshold = config.getint('thresholds', 'smtp_auth_fail_threshold', fallback=10)
@@ -57,6 +58,13 @@ class MailDetector:
         if self.corroborator and username:
             self.corroborator.record_auth_failure(username)
 
+    def _record_spray(self, ip, username, service):
+        """Feed the spray detector (v1.8.0). After the whitelist bypass, like
+        _record_failure; it applies its own exemptions before counting and
+        never raises."""
+        if self.spray_detector and username:
+            self.spray_detector.record_failure(ip, username, service)
+
     def _geo(self, ip):
         if self.geoip and getattr(self.geoip, 'enabled', False):
             try:
@@ -69,6 +77,10 @@ class MailDetector:
 
     def _on_auth(self, ip, service, username):
         """Common post-auth hook: geo-enrich, record, notify compromise detector."""
+        # Before record_auth(): that row would make every login look like it
+        # came from an IP already known for this account.
+        if self.spray_detector:
+            self.spray_detector.on_success(ip, service, username)
         geo = self._geo(ip)
         self.db.record_auth(ip, service, username, geo=geo)
         if self.distributed_auth_detector:
@@ -114,6 +126,7 @@ class MailDetector:
             # Username is best-effort on Postfix fail lines; only 3.8+ logs
             # it on failure. Left blank when unavailable.
             self._record_failure(username)
+            self._record_spray(ip, username, 'smtp')
             count = self.hits_smtp.add(ip)
             if count >= self.smtp_threshold:
                 if self.db.is_ip_authenticated(ip, self.trust_duration):
@@ -167,6 +180,7 @@ class MailDetector:
             return
         # Dovecot reliably logs user=<...> on failed auth lines.
         self._record_failure(username)
+        self._record_spray(ip, username, service)
         count = self.hits_imap.add(ip)
         if count >= self.imap_threshold:
             if self.db.is_ip_authenticated(ip, self.trust_duration):

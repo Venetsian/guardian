@@ -13,6 +13,7 @@ from .ssh import SSHDetector
 from .roundcube import RoundcubeDetector
 from .distributed_auth import DistributedAuthDetector
 from .post_flood import PostFloodDetector
+from .spray import SprayDetector
 
 __all__ = [
     'HitTracker',
@@ -22,4 +23,5 @@ __all__ = [
     'RoundcubeDetector',
     'DistributedAuthDetector',
     'PostFloodDetector',
+    'SprayDetector',
 ]

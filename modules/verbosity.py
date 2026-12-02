@@ -33,6 +33,7 @@ ALWAYS_IMMEDIATE_RULES = frozenset({
     'compromise',      # account takeover
     'cidr',            # /24 aggregation fired
     'block_failed',    # firewall backend broken
+    'spray_success',   # a new IP got into a mailbox that is being sprayed
 })
 
 # Per-rule defaults. Tuned so noisy web-scanner traffic stays quiet out of the
@@ -62,6 +63,13 @@ DEFAULTS = {
     'ssh_fail':        'immediate',
     'ssh_invalid':     'immediate',
     'ssh_root':        'immediate',  # v1.5 — root brute force, always loud
+
+    # Mail — password spray (v1.8.0). The blocks are bulk by nature (one per
+    # spraying IP), so they default to the digest; a success never does.
+    'spray_unknown_user': 'digest',
+    'spray_multi_user':   'digest',
+    'spray_target':       'digest',
+    'spray_success':      'immediate',
 
     # Web — POST-flood (v1.5)
     # Default 'digest' because the FP profile is not yet proven in production.

@@ -11,10 +11,17 @@ Supports multiple mail server types via RECIPES:
   - iredmail            iRedMail (toggle_enabled strategy)
   - custom              Manual config (toggle_enabled strategy)
 
-Two disable strategies:
+Three disable strategies:
   - toggle_enabled:  SET enabled=0 / enabled=1 (classic approach)
   - password_reset:  Scramble password to lock account, store original
                      hash in Guardian's DB so it can be restored.
+  - lock_column:     (v1.8.0) set a login-lock column to a marker value and
+                     clear it again, never touching the enabled column. Chosen
+                     by setting [mail_backend] lock_column. Preferred wherever
+                     the schema has a switch that stops LOGIN only: on a
+                     Postfix/Dovecot virtual_users schema, enabled = 0 also
+                     makes the address an unknown recipient, so mail to it
+                     bounces for as long as it is disabled.
 
 The operator must create a least-privilege SQL user ahead of time.
 Required privileges differ by strategy:
@@ -26,6 +33,10 @@ Required privileges differ by strategy:
   password_reset:
     GRANT SELECT (email, password), UPDATE (password)
       ON cyberpanel.e_users TO 'wp_guardian'@'localhost';
+
+  lock_column:
+    GRANT SELECT (email, enabled, <lock_column>), UPDATE (<lock_column>)
+      ON mailserver.virtual_users TO 'wp_guardian'@'localhost';
 
 Substitute your own database/table/column names — the ones above are the
 defaults for two common layouts, not a fixed requirement. Whatever you set in
@@ -61,7 +72,9 @@ OPTIONAL — forwarding-injection check (read-only):
 import crypt
 import logging
 import os
+import shlex
 import string
+import subprocess
 
 logger = logging.getLogger('wp-guardian.mail_backend')
 
@@ -113,6 +126,23 @@ RECIPES = {
 }
 
 
+def record_cli_mailbox_action(db, backend, username, action, reason,
+                              success=True, error=''):
+    """Audit row for a manual CLI disable/enable (v1.8.0).
+
+    password_reset writes its own row (it must store the hash), so it is
+    skipped here; toggle_enabled and lock_column get one, and the reason names
+    the method like the compromise path does.
+    """
+    if getattr(backend, 'disable_strategy', '') == 'password_reset' and success:
+        return
+    method = getattr(backend, 'method_label', '')
+    if isinstance(method, str) and method:
+        reason = "{r} ({m})".format(r=reason, m=method)
+    db.insert_mailbox_action(username=username, action=action, actor='cli',
+                             reason=reason, success=success, error_message=error)
+
+
 def get_recipes():
     """Return the recipe registry (for wizards/installers)."""
     return RECIPES
@@ -159,6 +189,9 @@ class MailBackend:
         self.type = config.get('mail_backend', 'type', fallback='none').strip().lower()
         self.enabled = False
         self.init_error = None  # stores the reason if init fails
+        self.lock_col = None
+        self.lock_value = ''
+        self.kick_command = ''
         self._pymysql = None
         self._guardian_db = guardian_db
 
@@ -210,8 +243,34 @@ class MailBackend:
             self._config_or_recipe(config, 'email_column', recipe, 'email')
         )
 
+        # Lock-column mode (v1.8.0): an explicit lock_column replaces the
+        # recipe's strategy whatever it was, and enabled_column is never used.
+        lock_raw = config.get('mail_backend', 'lock_column', fallback='').strip()
+        if lock_raw:
+            try:
+                self.lock_col = self._sanitize_ident(lock_raw)
+            except ValueError as e:
+                msg = "Invalid [mail_backend] lock_column: {e}".format(e=e)
+                logger.error(msg)
+                self.init_error = msg
+                return
+            self.lock_value = config.get(
+                'mail_backend', 'lock_value', fallback='security').strip()
+            if not self.lock_value:
+                msg = "[mail_backend] lock_column needs a non-empty lock_value"
+                logger.error(msg)
+                self.init_error = msg
+                return
+            self.kick_command = config.get(
+                'mail_backend', 'kick_command',
+                fallback='doveadm kick {email}').strip()
+            self.disable_strategy = 'lock_column'
+
         # Strategy-specific columns
-        if self.disable_strategy == 'toggle_enabled':
+        if self.disable_strategy == 'lock_column':
+            self.enabled_col = None
+            self.password_col = None
+        elif self.disable_strategy == 'toggle_enabled':
             self.enabled_col = self._sanitize_ident(
                 self._config_or_recipe(config, 'enabled_column', recipe, 'enabled')
             )
@@ -276,6 +335,13 @@ class MailBackend:
             t=self.type, db=self.database, tbl=self.table, s=self.disable_strategy
         ))
 
+    @property
+    def method_label(self):
+        """How a disable is done, for the mailbox_actions audit text."""
+        if getattr(self, 'lock_col', None):
+            return "lock_column {c}={v}".format(c=self.lock_col, v=self.lock_value)
+        return "strategy {s}".format(s=getattr(self, 'disable_strategy', '?'))
+
     @staticmethod
     def _config_or_recipe(config, key, recipe, default):
         """Return explicit config value if set and non-empty, else recipe default."""
@@ -301,6 +367,8 @@ class MailBackend:
             database=self.database,
             autocommit=False,
             connect_timeout=5,
+            read_timeout=10,
+            write_timeout=10,
             charset='utf8mb4',
         )
 
@@ -327,6 +395,12 @@ class MailBackend:
 
         if self.disable_strategy == 'password_reset':
             return self._disable_via_password_reset(email)
+        elif self.disable_strategy == 'lock_column':
+            changed = self._disable_via_lock(email)
+            if changed:
+                # A lock stops new logins only; open IMAP sessions live on.
+                self._kick(email)
+            return changed
         else:
             return self._disable_via_toggle(email)
 
@@ -337,6 +411,8 @@ class MailBackend:
 
         if self.disable_strategy == 'password_reset':
             return self._enable_via_password_restore(email)
+        elif self.disable_strategy == 'lock_column':
+            return self._enable_via_lock(email)
         else:
             return self._enable_via_toggle(email)
 
@@ -347,8 +423,45 @@ class MailBackend:
 
         if self.disable_strategy == 'password_reset':
             return self._is_enabled_password_check(email)
+        elif self.disable_strategy == 'lock_column':
+            return self._is_enabled_lock_check(email)
         else:
             return self._is_enabled_toggle_check(email)
+
+    def list_mailboxes(self):
+        """Every mailbox address the mail database knows, lower-cased.
+
+        Returns a set, or **None** when the read could not be done (backend
+        not configured, no GRANT, DB down). None and an empty set mean
+        different things to the caller: the spray detector skips the rules
+        that need to know whether a name exists on None, and must never read
+        it as "nothing exists". Disabled and locked mailboxes are included;
+        they still exist.
+        """
+        if not self.enabled:
+            return None
+        sql = "SELECT {em} FROM {tbl}".format(em=self.email_col, tbl=self.table)
+        try:
+            conn = self._connect()
+        except Exception as e:
+            logger.warning("Mailbox list unavailable: cannot connect: {e}".format(e=e))
+            return None
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(sql)
+                rows = cur.fetchall()
+            finally:
+                cur.close()
+        except Exception as e:
+            logger.warning("Mailbox list unavailable: {e}".format(e=e))
+            return None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return set(str(r[0]).strip().lower() for r in rows if r and r[0])
 
     # ------------------------------------------------------------------
     # Alias / forwarding inspection (read-only, optional)
@@ -491,6 +604,96 @@ class MailBackend:
                 cur.close()
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # lock_column strategy (v1.8.0)
+    # ------------------------------------------------------------------
+
+    def _disable_via_lock(self, email):
+        """Set the lock marker, but only on an unlocked row.
+
+        `lock IS NULL` is what keeps a lock someone else put there (a billing
+        lock, say) from being overwritten by ours.
+        """
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            try:
+                sql = (
+                    "UPDATE {tbl} SET {lk} = %s "
+                    "WHERE {em} = %s AND {lk} IS NULL"
+                ).format(tbl=self.table, lk=self.lock_col, em=self.email_col)
+                cur.execute(sql, (self.lock_value, email))
+                rows = cur.rowcount
+                conn.commit()
+                return rows > 0
+            finally:
+                cur.close()
+        finally:
+            conn.close()
+
+    def _enable_via_lock(self, email):
+        """Clear the lock, but only when it still holds OUR marker.
+
+        A mailbox locked for another reason is left alone, so a paid-up
+        account never lifts a security lock and the other way round.
+        """
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            try:
+                sql = (
+                    "UPDATE {tbl} SET {lk} = NULL "
+                    "WHERE {em} = %s AND {lk} = %s"
+                ).format(tbl=self.table, lk=self.lock_col, em=self.email_col)
+                cur.execute(sql, (email, self.lock_value))
+                rows = cur.rowcount
+                conn.commit()
+                return rows > 0
+            finally:
+                cur.close()
+        finally:
+            conn.close()
+
+    def _is_enabled_lock_check(self, email):
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            try:
+                sql = "SELECT {lk} FROM {tbl} WHERE {em} = %s".format(
+                    lk=self.lock_col, tbl=self.table, em=self.email_col)
+                cur.execute(sql, (email,))
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                return row[0] is None
+            finally:
+                cur.close()
+        finally:
+            conn.close()
+
+    def _kick(self, email):
+        """End the mailbox's open sessions after a successful lock.
+
+        kick_command is split into an argument list and run WITHOUT a shell;
+        {email} is substituted per argument, so no address can add arguments.
+        A failure is logged and never fatal: the lock already stands.
+        """
+        if not self.kick_command or not email or email.startswith('-'):
+            return
+        try:
+            args = [a.replace('{email}', email)
+                    for a in shlex.split(self.kick_command)]
+            if not args:
+                return
+            result = subprocess.run(args, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    universal_newlines=True, timeout=15)
+            if result.returncode != 0:
+                logger.warning("Session kick for {e} exited {c}: {m}".format(
+                    e=email, c=result.returncode, m=(result.stderr or '').strip()[:200]))
+        except Exception as e:
+            logger.warning("Session kick for {e} failed: {x}".format(e=email, x=e))
 
     # ------------------------------------------------------------------
     # password_reset strategy (CyberPanel)

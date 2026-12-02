@@ -19,6 +19,8 @@ WP-Guardian monitors web, SMTP, IMAP/POP3, and SSH logs, automatically blocks at
 - **Outbound corroboration (v1.7.15+)** — the payload-phase counterpart to the above: Guardian records what a mailbox actually *sent* and corroborates on volume far above the account's own normal rate, or one message addressed to an implausible number of recipients. Postfix's queue ID is the join key and the join is mandatory — `qmgr` logs inbound and outbound mail identically, so counting it alone would measure how much mail *arrives* for an account and call it sending. Only a queue ID first seen on an authenticated `smtpd` line is counted, which also picks up PHP-originated mail relayed from a compromised website. The volume check compares each account against itself and is therefore **deliberately inert for its first two weeks** — on an empty table every account looks anomalous — but `backfill_maillog.py --outbound-only` replays your existing rotated logs and arms it on day one. Recipient fan-out needs no baseline at all. `--outbound-stats` shows what has accrued
 - **Mail schema auto-detection (v1.7.12+)** — `--detect-mail-schema` reads what Postfix and Dovecot already declare about themselves (`postconf` map files, `password_query`, `mail_location`) and tells you the `[mail_backend]` settings and the exact `GRANT` they imply. No database credentials needed, so it runs before Guardian's own DB user exists, and it works across Postfixadmin / Mailcow / iRedMail / CyberPanel / custom schemas because the query text differs but the place you find it doesn't. It refuses to guess — a `JOIN`, an `ldap:` map or a chained map reports "could not determine" rather than a confident wrong table name
 - **Compromise enforcement is per-rule and provisional (v1.7.11+)** — the three trigger rules are not equally trustworthy, so each carries its own `action_<rule>`. The ASN rule ships as `alert_only`: a multi-homed user with two fixed lines and a phone routinely reaches 4–5 ASNs inside one country, which is indistinguishable from credential abuse and produced two production false positives. And any mailbox disable is **reversed automatically after 4h** unless an operator confirms it with `/confirm <event_id>` — bounding a detection error to hours instead of "however long until someone notices an alert that landed at 02:00". Reversal is safe because the source IPs stay firewall-blocked on their own tier schedule
+- **Mail password-spray defence (v1.8.0+)** — a distributed spray (thousands of addresses, one or two guesses each) never trips a per-IP counter. The failed-login lines name the account that was tried, so `SprayDetector` counts failures per name and per IP and blocks the IPs: ones that keep trying names that are not mailboxes, ones that try many different names, and ones that join a spray against a mailbox that many other IPs are already failing against. It never locks a mailbox, exempts trusted and owner IPs before it counts anything, and starts in `observe` mode (logs `WOULD-BLOCK`, never blocks). Off by default.
+- **Lock-column mailbox mode (v1.8.0+)** — `[mail_backend] lock_column` locks a compromised mailbox by setting a login-only column instead of `enabled = 0`, which on a Postfix/Dovecot `virtual_users` schema also makes the address an unknown recipient and bounces its mail. Only an unlocked row is locked and only our own marker is cleared; open IMAP sessions are ended with `doveadm kick`.
 - **GeoIP enrichment (v1.4+)** — every auth event and block is tagged with country, city, ASN, and ASN organization via MaxMind GeoLite2
 - **Three-tier escalation** — 24h block, 30d block, permanent ban with automatic tier advancement. An hourly reaper (v1.7.9+) actually enforces those durations: tier-1/tier-2 blocks are released when they expire and the tier is reset so repeat offenders still escalate, while tier 3 stays permanent. Clearing a false positive with `--unblock` resets the escalation ladder rather than arming the next rung
 - **Cloud mail relay protection (v1.7.9+)** — IPs in a trusted ASN (Microsoft 365, Google Workspace, iCloud) are never firewall-dropped for mail rules or compromise handling. New Outlook syncs IMAP through Microsoft's cloud, so blocking a relay cuts off the legitimate client and stops no attacker — and per-IP whitelisting doesn't hold because those relays rotate. Scoped to mail services, so an Azure VM in the same ASN scanning `wp-login.php` is still blocked
@@ -364,6 +366,46 @@ Default verbosity is `digest` — alerts batch hourly so you can observe the FP 
 /verbosity post_flood immediate
 ```
 
+### Mail spray detector (v1.8.0+)
+
+Off by default. It reads the account name from every failed login (Postfix `sasl_username=`, Dovecot `user=<...>`, the Roundcube form) and, in `enforce` mode, blocks the **IP** through the normal tiers:
+
+| Rule | Fires when |
+|---|---|
+| `spray_unknown_user` | an IP has `nonexistent_user_threshold` (2) failures against names that are not mailboxes here |
+| `spray_multi_user` | an IP fails against `ip_distinct_users_threshold` (3) different names in `ip_window` |
+| `spray_target` | an IP has `sprayed_ip_threshold` failures against a **sprayed** mailbox (one that `user_distinct_ips_threshold` (10) different IPs failed against within `user_window`) |
+| `spray_success` | alert only: a never-seen IP logged in to a sprayed mailbox. Immediate, cannot be muted |
+
+```ini
+[spray_detection]
+enabled = true
+mode = observe                    # observe: log WOULD-BLOCK + count, never block; then enforce
+sprayed_ip_threshold = 2          # 1 = block on the first failure against a sprayed mailbox
+require_full_address = false      # true when every login on this host is a full address
+```
+
+- **Hosts under a real spray use `sprayed_ip_threshold = 1`.** The public default is 2 (gentler): an owner's brand-new device with a typo is not blocked on its first failure, and the other two rules carry more of the load.
+- **It never locks or disables a mailbox.** Failed logins are written by the attacker; a rule that locked on them would be a free denial of service against your own customers.
+- **Exempt before counting:** whitelisted IPs, an IP that logged in anywhere within `mail_trust_duration`, an IP that logged in as *this* name within `known_ip_days`, and the mailbox Guardian itself disabled. An exempt failure counts for nothing, not even toward "sprayed".
+- **No mailbox list, no existence rules.** `spray_unknown_user` (except for names without `@` under `require_full_address`) and `spray_target` need to know which names exist; they read the list through `[mail_backend]` (a `SELECT` on the email column) and are skipped when it is not configured or the read fails. `spray_multi_user` works without it.
+- **Observe first.** `WOULD-BLOCK ip=... rule=...` goes to the log and the per-rule counts, plus the sprayed mailboxes, go into the daily Telegram summary. `spray_unknown_user`, `spray_multi_user` and `spray_target` default to `digest` in `/verbosity`.
+
+Memory is bounded (`max_tracked_users`, least recently seen dropped first) and swept every five minutes; state is lost on restart, which costs at most one window.
+
+### Mailbox lock column (v1.8.0+)
+
+On a Postfix/Dovecot `virtual_users` schema, `enabled = 0` is a delivery switch: Postfix's mailbox map and Dovecot's `user_query` both filter on it, so a disabled address becomes an unknown recipient and its mail bounces. If your schema has a column that stops logins only (NULL = open, any value = locked; Dovecot's `password_query` says `AND <column> IS NULL`), use it:
+
+```ini
+[mail_backend]
+lock_column = login_lock
+lock_value = security
+kick_command = doveadm kick {email}   # empty = no kick
+```
+
+Disable runs `UPDATE .. SET login_lock = 'security' WHERE email = %s AND login_lock IS NULL`; enable runs `SET login_lock = NULL WHERE email = %s AND login_lock = 'security'`, so a lock someone else set (for example `nonpayment`) is never overwritten or lifted. `enabled_column` is not touched in this mode. The kick (an argument list, no shell) runs only after a successful lock; a failure is logged, not fatal. Grant: `GRANT SELECT (email, enabled, <lock_column>), UPDATE (<lock_column>) ON <db>.<table> TO 'wp_guardian'@'localhost';`
+
 ### SSH root brute force
 
 ```ini
@@ -470,6 +512,7 @@ All of the above is observable from Telegram once `commands_enabled = true`:
 │   ├── roundcube.py        # Roundcube errors.log detector
 │   ├── distributed_auth.py # Cross-protocol compromise detector
 │   ├── post_flood.py       # Two-stage POST-flood detector (v1.5+)
+│   ├── spray.py            # Mail password-spray detector (v1.8.0+)
 │   ├── cms_base.py         # Per-CMS detector base class (v1.5+)
 │   ├── joomla.py           # Joomla skeleton (v1.5; auth-failure detect lands in v1.6+)
 │   └── drupal.py           # Drupal skeleton  (same status)
@@ -543,7 +586,8 @@ All of the above is observable from Telegram once `commands_enabled = true`:
 │   ├── test_mail_schema.py       # Schema detection refusals (v1.7.12+)
 │   ├── test_outbound.py          # Queue-ID join + outbound signals (v1.7.15+)
 │   ├── test_log_forgery.py       # Client-written log text is never an event (v1.7.20+)
-│   └── test_mikrotik_injection.py # Client text never reaches RouterOS as syntax (v1.7.20+)
+│   ├── test_mikrotik_injection.py # Client text never reaches RouterOS as syntax (v1.7.20+)
+│   └── test_spray.py             # Spray rules, exemptions, lock-column SQL, tracker sweep (v1.8.0+)
 ├── migrations/
 │   └── *.sql               # Database migrations (… 010_compromise_confirmed_at, 011_outbound_activity, 012_dry_run_tiers)
 ├── state/

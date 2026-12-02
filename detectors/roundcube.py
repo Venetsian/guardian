@@ -80,11 +80,13 @@ class RoundcubeDetector:
         user@example.com against localhost from 198.51.100.21. ...
     """
 
-    def __init__(self, config, blocker, db, whitelist=None, corroborator=None):
+    def __init__(self, config, blocker, db, whitelist=None, corroborator=None,
+                 spray_detector=None):
         self.blocker = blocker
         self.db = db
         self.whitelist = whitelist
         self.corroborator = corroborator
+        self.spray_detector = spray_detector
         self.time_window = config.getint('thresholds', 'time_window', fallback=300)
         self.threshold = config.getint('thresholds', 'roundcube_fail_threshold', fallback=10)
         self.trust_duration = config.getint('auth_tracking', 'mail_trust_duration', fallback=24) * 3600
@@ -115,6 +117,10 @@ class RoundcubeDetector:
         # whitelist bypass on purpose — see MailDetector._record_failure.
         if self.corroborator and username:
             self.corroborator.record_auth_failure(username)
+
+        # Spray detector (v1.8.0), also after the whitelist bypass.
+        if self.spray_detector and username:
+            self.spray_detector.record_failure(ip, username, 'roundcube')
 
         count = self.hits.add(ip)
         if count >= self.threshold:

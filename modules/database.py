@@ -790,6 +790,24 @@ class GuardianDB:
         )
         return cursor.fetchone() is not None
 
+    def ip_has_login_as(self, ip, username, lookback_seconds):
+        """Has this IP logged in successfully as THIS username lately?
+
+        The "owner IP" test of the spray detector (v1.8.0). Like
+        has_auth_history() but the user name is compared case-insensitively,
+        because the log writes whatever case the client typed and the detector
+        folds it to lower case. The ip index narrows the scan to one address.
+        """
+        if not ip or not username:
+            return False
+        cutoff = int(time.time()) - int(lookback_seconds)
+        cursor = self.conn.execute(
+            "SELECT 1 FROM auth_sessions "
+            "WHERE ip = ? AND timestamp > ? AND lower(username) = ? LIMIT 1",
+            (ip, cutoff, username.strip().lower())
+        )
+        return cursor.fetchone() is not None
+
     def last_known_asn(self, ip):
         """Best-effort ASN for an IP from data we already recorded.
 

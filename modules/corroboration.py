@@ -53,6 +53,11 @@ from detectors.base import HitTracker
 
 logger = logging.getLogger('wp-guardian.corroboration')
 
+# Most usernames the failure counter holds at once. The key is a name the
+# remote side chooses, so a spray of random names would otherwise grow it
+# without bound (the 5-minute sweep only helps once the window has passed).
+MAX_TRACKED_USERNAMES = 20000
+
 
 class AbuseCorroborator:
     def __init__(self, config, db, mail_backend=None):
@@ -88,7 +93,7 @@ class AbuseCorroborator:
         # a restart costs one corroborating signal — which fails toward "don't
         # disable". A table would trade a real write-amplification problem for
         # a benefit nobody would notice.
-        self._failures = HitTracker(failure_window)
+        self._failures = HitTracker(failure_window, max_keys=MAX_TRACKED_USERNAMES)
 
         # /var/vmail/{domain}/{user} — deliberately NOT Dovecot's own %d/%n
         # syntax. ConfigParser runs BasicInterpolation, so a literal % in any
@@ -176,6 +181,15 @@ class AbuseCorroborator:
             self._failures.add(self._normalize(username))
         except Exception as e:
             logger.debug("failure tracking error: {e}".format(e=e))
+
+    def cleanup(self):
+        """Drop usernames whose failures have all aged out (5-minute tick).
+
+        cleanup_trackers() only visits trackers on a log detector, and this
+        one lives here, so before v1.8.0 every username ever failed stayed as
+        a dict key for the life of the process.
+        """
+        self._failures.cleanup()
 
     @staticmethod
     def _normalize(username):
