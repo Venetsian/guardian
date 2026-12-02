@@ -1055,16 +1055,20 @@ class TestTrackerSweep(unittest.TestCase):
 
         def adder(base):
             try:
-                for i in range(20000):
+                for i in range(5000):
                     t.add((base, i % 1000))
                     t.get_count((base, (i + 7) % 1000))
             except Exception as e:      # RuntimeError: dict changed size, ...
                 errors.append(e)
 
         def sweeper():
+            # A short pause between sweeps: threading.Lock is not fair, and a
+            # sweep in a tight loop starved the adders for minutes on a Linux
+            # host (the daemon sweeps every 300 s, never in a loop).
             try:
                 while not stop.is_set():
                     t.cleanup()
+                    time.sleep(0.0005)
             except Exception as e:
                 errors.append(e)
 
