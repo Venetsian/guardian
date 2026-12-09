@@ -715,7 +715,8 @@ universal_paths =
 #
 # and one that only alerts, immediately and unmutably:
 #
-#   spray_success       a never-seen IP logged in to a sprayed mailbox
+#   spray_success       a login to a sprayed mailbox from an IP and a network
+#                       the mailbox has not logged in from
 #
 # It blocks IPs. It NEVER locks or disables a mailbox: failed logins are
 # written by the attacker, so a rule that locked on them would be a free
@@ -723,7 +724,9 @@ universal_paths =
 #
 # Exempt before anything is counted: whitelisted IPs, an IP that logged in
 # anywhere within [auth_tracking] mail_trust_duration, an IP that logged in as
-# THIS name within known_ip_days, and the mailbox Guardian itself disabled.
+# THIS name within known_ip_days, an IP in a network THIS name logged in from
+# within known_ip_days (known_network), and the mailbox Guardian itself
+# disabled.
 #
 # The rules that need to know whether a name is a mailbox read the list from
 # [mail_backend] (SELECT on the email column only). With no mail backend, or
@@ -767,6 +770,16 @@ require_full_address = false
 # How far back a successful login makes an IP the "owner" of a name. Keep it
 # at or below the auth_sessions retention.
 known_ip_days = 90
+
+# Recognise the owner by network as well as by address. A network is an (ASN,
+# country) pair; it is known for a mailbox when the mailbox logged in from it
+# within known_ip_days. A failure from a known network counts for nothing and a
+# new IP inside one raises no spray_success (the per-IP mail thresholds still
+# apply). Needs [geoip] enabled, and for failures the mailbox list from
+# [mail_backend]; without them, or with no ASN for an address, the
+# address alone decides. An attacker in the owner's own ASN and country is not
+# counted by the spray rules for that mailbox. false = address only (v1.8.0).
+known_network = true
 
 # How long the mailbox list is cached, and how many names are tracked at once
 # (memory bound; the least recently seen are dropped first).

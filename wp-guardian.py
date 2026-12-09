@@ -328,7 +328,7 @@ class Guardian:
         try:
             self.spray_detector = SprayDetector(
                 self.config, self.blocker, self.db, self.mail_backend,
-                whitelist=self.whitelist
+                whitelist=self.whitelist, geoip=self.geoip
             )
         except Exception as e:
             self.logger.error(f"SprayDetector init failed: {e}")

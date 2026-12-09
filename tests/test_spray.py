@@ -41,7 +41,7 @@ from fakes_enforcement import (  # noqa: E402
 from detectors.base import HitTracker  # noqa: E402
 from detectors.mail import MailDetector  # noqa: E402
 from detectors.roundcube import RoundcubeDetector  # noqa: E402
-from detectors.spray import SprayDetector  # noqa: E402
+from detectors.spray import NETWORK_CACHE, SprayDetector  # noqa: E402
 from modules.compromise import CompromiseAction  # noqa: E402
 from modules.corroboration import AbuseCorroborator, MAX_TRACKED_USERNAMES  # noqa: E402
 from modules.mail_backend import MailBackend  # noqa: E402
@@ -90,6 +90,28 @@ class FakeMailboxes(object):
         return None if self.boxes is None else set(self.boxes)
 
 
+class FakeGeoIP(object):
+    """GeoIP as the spray detector sees it: `enabled` and `lookup(ip)`.
+    `geos` maps ip -> geo dict; any other address gets `default` (no ASN)."""
+
+    def __init__(self, geos=None, default=None, raises=False):
+        self.enabled = True
+        self.geos = geos or {}
+        self.default = default or {'asn': 0, 'country': '', 'asn_org': ''}
+        self.raises = raises
+        self.calls = 0
+
+    def lookup(self, ip):
+        self.calls += 1
+        if self.raises:
+            raise RuntimeError('geoip database unreadable')
+        return dict(self.geos.get(ip, self.default))
+
+
+def geo(asn, country, org='Example Mobile'):
+    return {'asn': asn, 'country': country, 'asn_org': org}
+
+
 class SprayCase(unittest.TestCase):
     def setUp(self):
         self.fx = DBFixture()
@@ -105,7 +127,7 @@ class SprayCase(unittest.TestCase):
             return real(ip, reason, **kw)
         self.blocker.block = spy
 
-    def build(self, backend='default', mode='enforce', **opts):
+    def build(self, backend='default', mode='enforce', geoip=None, **opts):
         sec = {'enabled': 'true', 'mode': mode}
         sec.update(opts)
         cfg = make_config(spray_detection=sec)
@@ -113,7 +135,7 @@ class SprayCase(unittest.TestCase):
             backend = FakeMailboxes()
         self.backend = backend
         return SprayDetector(cfg, self.blocker, self.fx.db, backend,
-                             whitelist=self.fx.whitelist)
+                             whitelist=self.fx.whitelist, geoip=geoip)
 
     def rules(self):
         return [r for _ip, r, _why in self.calls]
@@ -128,6 +150,10 @@ class SprayCase(unittest.TestCase):
 
     def login(self, ip, user, days_ago=0):
         self.fx.db.record_auth(ip, 'imap', user,
+                               timestamp=int(time.time()) - int(days_ago * 86400))
+
+    def login_geo(self, ip, user, geo_dict, days_ago=0):
+        self.fx.db.record_auth(ip, 'imap', user, geo=geo_dict,
                                timestamp=int(time.time()) - int(days_ago * 86400))
 
 
@@ -592,6 +618,310 @@ class TestSpraySuccess(SprayCase):
         for rule in ('spray_unknown_user', 'spray_multi_user', 'spray_target'):
             self.assertEqual(DEFAULTS[rule], 'digest')
             self.assertNotIn(rule, ALWAYS_IMMEDIATE_RULES)
+
+
+# ----------------------------------------------------------------------
+# Known network (v1.8.1): an (ASN, country) pair the mailbox logs in from
+# ----------------------------------------------------------------------
+HOME = geo(64500, 'US')
+OTHER = geo(64510, 'DE', 'Example Transit')
+
+
+class TestKnownNetwork(SprayCase):
+    def owner(self, geoip_default=HOME, name=ALICE, net=HOME, **opts):
+        """A detector whose mailbox `name` logged in from `net` 5 days ago,
+        where every unmapped address resolves to `geoip_default`."""
+        self.geoip = FakeGeoIP(default=geoip_default)
+        opts.setdefault('sprayed_ip_threshold', 1)
+        det = self.build(geoip=self.geoip, **opts)
+        self.login_geo(ipn(700), name, net, days_ago=5)
+        return det
+
+    def alerts(self):
+        return [m for m, _p in self.tg.sent if 'SPRAYED' in m]
+
+    def sprayed_by_other_network(self, **opts):
+        """A detector whose ALICE is sprayed by addresses in OTHER and has
+        only ever logged in from HOME."""
+        det = self.owner(geoip_default=OTHER, **opts)
+        self.spray(det, count=10)
+        self.assertEqual(det.summary(reset=False)['sprayed'], [ALICE])
+        return det
+
+    # -- failure path -----------------------------------------------------
+    def test_failures_from_a_known_network_count_for_nothing(self):
+        det = self.owner()
+        self.spray(det, count=12)
+        self.assertEqual(self.blocked(), [])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(det.summary(reset=False)['sprayed'], [])
+        self.assertEqual(det.summary(reset=False)['network_skips'], 12)
+
+    def test_same_asn_in_another_country_is_not_the_known_network(self):
+        det = self.owner(geoip_default=geo(64500, 'DE'))
+        self.spray(det, count=12)
+        self.assertEqual(det.summary(reset=False)['sprayed'], [ALICE])
+        self.assertIn('spray_target', self.rules())
+        self.assertGreaterEqual(len(self.blocked()), 1)
+        self.assertEqual(det.summary(reset=False)['network_skips'], 0)
+
+    def test_address_without_an_asn_is_judged_on_the_address_alone(self):
+        det = self.owner(geoip_default=geo(0, 'US'))
+        self.spray(det, count=12)
+        self.assertEqual(det.summary(reset=False)['sprayed'], [ALICE])
+        self.assertIn('spray_target', self.rules())
+        self.assertGreaterEqual(len(self.blocked()), 1)
+
+    def test_known_network_off_counts_failures_as_before(self):
+        det = self.owner(known_network='false')
+        self.spray(det, count=12)
+        self.assertEqual(det.summary(reset=False)['sprayed'], [ALICE])
+        self.assertIn('spray_target', self.rules())
+        self.assertEqual(det.summary(reset=False)['network_skips'], 0)
+
+    def test_without_a_geoip_object_failures_count_as_before(self):
+        det = self.build(sprayed_ip_threshold=1)
+        self.login_geo(ipn(700), ALICE, HOME, days_ago=5)
+        self.spray(det, count=12)
+        self.assertEqual(det.summary(reset=False)['sprayed'], [ALICE])
+        self.assertIn('spray_target', self.rules())
+
+    def test_disabled_geoip_counts_failures_as_before(self):
+        det = self.owner()
+        self.geoip.enabled = False
+        self.spray(det, count=12)
+        self.assertEqual(det.summary(reset=False)['sprayed'], [ALICE])
+        self.assertEqual(self.geoip.calls, 0)
+
+    def test_geoip_error_on_a_failure_counts_it_for_nothing(self):
+        # Failure path: an error is "cannot tell", so toward NOT counting.
+        # The success path fails the opposite way (see below).
+        det = self.owner()
+        self.geoip.raises = True
+        with self.assertLogs('wp-guardian.spray', level='ERROR') as logs:
+            self.spray(det, count=12)
+        self.assert_exempted_not_aborted(det, logs)
+
+    def test_database_error_on_a_failure_counts_it_for_nothing(self):
+        det = self.owner()
+        with mock.patch.object(det.db, 'login_networks',
+                               side_effect=RuntimeError('db locked')):
+            with self.assertLogs('wp-guardian.spray', level='ERROR') as logs:
+                self.spray(det, count=12)
+        self.assert_exempted_not_aborted(det, logs)
+
+    def assert_exempted_not_aborted(self, det, logs):
+        """The check itself decided "exempt"; the outer catch-all in
+        record_failure(), which would also block nothing, never ran."""
+        text = '\n'.join(logs.output)
+        self.assertIn('Spray network check failed', text)
+        self.assertNotIn('Spray detector error', text)
+        self.assertEqual(self.blocked(), [])
+        self.assertEqual(det.summary(reset=False)['sprayed'], [])
+        self.assertEqual(len(det._users), 0)
+        self.assertEqual(len(det._ips), 0)
+
+    def test_exempt_failure_leaves_no_trace_in_the_trackers(self):
+        det = self.owner()
+        self.spray(det, count=3)
+        self.assertEqual(len(det._users), 0)
+        self.assertEqual(len(det._ips), 0)
+
+    def test_without_the_mailbox_list_no_name_buys_a_scan(self):
+        # State "cannot tell": the name is the attacker's text, so it must not
+        # cost a table scan, and nothing is exempt by network.
+        self.geoip = FakeGeoIP(default=HOME)
+        det = self.build(backend=FakeMailboxes(boxes=None), geoip=self.geoip)
+        self.login_geo(ipn(700), ALICE, HOME, days_ago=5)
+        with mock.patch.object(det.db, 'login_networks',
+                               wraps=det.db.login_networks) as spy:
+            self.spray(det, count=5)
+        self.assertEqual(spy.call_count, 0)
+        self.assertEqual(self.geoip.calls, 0)
+        self.assertEqual(len(det._users[ALICE]), 5)
+        self.assertEqual(det.summary(reset=False)['network_skips'], 0)
+
+    def test_name_that_is_not_a_mailbox_never_consults_the_network(self):
+        det = self.owner()
+        with mock.patch.object(det.db, 'login_networks',
+                               wraps=det.db.login_networks) as spy:
+            det.record_failure(ipn(100), 'nobody@example.com')
+            det.record_failure(ipn(100), 'nobody@example.com')
+        self.assertEqual(spy.call_count, 0)
+        self.assertEqual(self.geoip.calls, 0)
+        self.assertEqual(self.rules(), ['spray_unknown_user'])
+
+    def test_login_networks_is_read_once_per_name(self):
+        det = self.owner(geoip_default=OTHER)
+        with mock.patch.object(det.db, 'login_networks',
+                               wraps=det.db.login_networks) as spy:
+            self.spray(det, count=6)
+        self.assertEqual(spy.call_count, 1)
+
+    def test_cleanup_drops_a_cached_network_set_older_than_the_cache(self):
+        det = self.owner(geoip_default=OTHER)
+        self.spray(det, count=2)
+        self.assertIn(ALICE, det._networks)
+        det.cleanup()
+        self.assertIn(ALICE, det._networks)                 # fresh: kept
+        det._networks[ALICE][0] -= NETWORK_CACHE + 10
+        det.cleanup()
+        self.assertNotIn(ALICE, det._networks)
+
+    def test_network_cache_is_capped(self):
+        boxes = set('user{n}@example.com'.format(n=n) for n in range(150))
+        self.geoip = FakeGeoIP(default=OTHER)
+        det = self.build(backend=FakeMailboxes(boxes), geoip=self.geoip,
+                         max_tracked_users=100)
+        for n in range(150):
+            det.record_failure(ipn(n), 'user{n}@example.com'.format(n=n))
+        self.assertGreater(len(det._networks), 0)
+        self.assertLessEqual(len(det._networks), 100)
+
+    # -- success path -----------------------------------------------------
+    def test_new_address_in_a_known_network_is_not_alerted(self):
+        det = self.sprayed_by_other_network()
+        self.geoip.geos[ipn(500)] = HOME
+        det.on_success(ipn(500), 'imap', ALICE)
+        self.assertEqual(self.alerts(), [])
+        out = det.summary(reset=False)
+        self.assertEqual(out['network_logins'], 1)
+        self.assertEqual(out['success_alerts'], 0)
+
+    def test_login_from_a_new_network_in_a_new_country_alerts(self):
+        det = self.sprayed_by_other_network()
+        self.geoip.geos[ipn(501)] = geo(64501, 'FR', 'Example Roaming')
+        det.on_success(ipn(501), 'imap', ALICE)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('AS64501', alerts[0])
+        self.assertIn('Example Roaming', alerts[0])
+        self.assertIn('never from FR', alerts[0])
+        self.assertEqual(det.summary(reset=False)['success_alerts'], 1)
+
+    def test_login_from_a_new_asn_in_a_known_country_says_so(self):
+        det = self.sprayed_by_other_network()
+        self.geoip.geos[ipn(502)] = geo(64501, 'US')
+        det.on_success(ipn(502), 'imap', ALICE)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('it does log in from US', alerts[0])
+        self.assertNotIn('never from', alerts[0])
+
+    def test_second_address_in_the_same_new_network_does_not_alert_again(self):
+        det = self.sprayed_by_other_network()
+        self.geoip.geos[ipn(501)] = geo(64501, 'FR')
+        self.geoip.geos[ipn(503)] = geo(64501, 'FR')
+        det.on_success(ipn(501), 'imap', ALICE)
+        # Without the alert cooldown: the network was learned from the first
+        # login, before record_auth() would have stored it.
+        det._success_alerted.clear()
+        det.on_success(ipn(503), 'imap', ALICE)
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(det.summary(reset=False)['network_logins'], 1)
+
+    def test_known_network_off_alerts_on_a_new_address_as_before(self):
+        det = self.sprayed_by_other_network(known_network='false')
+        self.geoip.geos[ipn(500)] = HOME
+        det.on_success(ipn(500), 'imap', ALICE)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('has never logged in as it before', alerts[0])
+        self.assertEqual(det.summary(reset=False)['network_logins'], 0)
+
+    def test_login_from_an_address_without_an_asn_alerts_on_the_address(self):
+        det = self.sprayed_by_other_network()
+        self.geoip.geos[ipn(500)] = geo(0, 'US')
+        det.on_success(ipn(500), 'imap', ALICE)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('has never logged in as it before', alerts[0])
+
+    def test_geoip_error_on_a_login_still_alerts_with_the_address_wording(self):
+        # Success path: an error is "cannot tell", so toward ALERTING. This is
+        # the opposite of the failure path, on purpose.
+        det = self.sprayed_by_other_network()
+        self.geoip.raises = True
+        det.on_success(ipn(500), 'imap', ALICE)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('has never logged in as it before', alerts[0])
+        self.assertNotIn('AS6', alerts[0])
+
+    def test_database_error_on_a_login_still_alerts(self):
+        det = self.sprayed_by_other_network()
+        self.geoip.geos[ipn(500)] = HOME
+        with mock.patch.object(det.db, 'login_networks',
+                               side_effect=RuntimeError('db locked')):
+            det._networks.clear()
+            det.on_success(ipn(500), 'imap', ALICE)
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_without_a_geoip_object_the_alert_uses_the_address_wording(self):
+        det = self.build()
+        self.spray(det, count=10)
+        det.on_success(ipn(500), 'imap', ALICE)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('has never logged in as it before', alerts[0])
+
+    def test_org_name_in_the_alert_is_html_escaped(self):
+        det = self.sprayed_by_other_network()
+        self.geoip.geos[ipn(501)] = geo(64501, 'FR', 'A<b>&Co')
+        det.on_success(ipn(501), 'imap', ALICE)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('A&lt;b&gt;&amp;Co', alerts[0])
+        self.assertNotIn('A<b>&Co', alerts[0])
+
+
+class TestLoginNetworks(SprayCase):
+    def test_name_is_compared_case_insensitively(self):
+        self.login_geo(ipn(1), 'Alice@Example.com', geo(64500, 'US'))
+        self.assertEqual(self.fx.db.login_networks('alice@example.com', 86400),
+                         {(64500, 'US')})
+
+    def test_rows_without_an_asn_are_left_out(self):
+        self.login_geo(ipn(1), ALICE, geo(0, 'US'))
+        self.login(ipn(2), ALICE)
+        self.assertEqual(self.fx.db.login_networks(ALICE, 86400), set())
+
+    def test_rows_older_than_the_lookback_are_left_out(self):
+        self.login_geo(ipn(1), ALICE, geo(64500, 'US'), days_ago=10)
+        self.login_geo(ipn(2), ALICE, geo(64501, 'FR'), days_ago=1)
+        self.assertEqual(self.fx.db.login_networks(ALICE, 5 * 86400),
+                         {(64501, 'FR')})
+
+    def test_pairs_are_distinct_and_other_names_are_left_out(self):
+        for i in range(3):
+            self.login_geo(ipn(i), ALICE, geo(64500, 'US'))
+        self.login_geo(ipn(5), ALICE, geo(64500, 'DE'))
+        self.login_geo(ipn(6), BOB, geo(64502, 'US'))
+        self.assertEqual(self.fx.db.login_networks(ALICE, 86400),
+                         {(64500, 'US'), (64500, 'DE')})
+
+    def test_empty_name_gives_an_empty_set(self):
+        self.login_geo(ipn(1), ALICE, geo(64500, 'US'))
+        self.assertEqual(self.fx.db.login_networks('', 86400), set())
+        self.assertEqual(self.fx.db.login_networks(None, 86400), set())
+
+
+class TestKnownNetworkSummary(SprayCase):
+    BASE = {'mode': 'enforce', 'sprayed': [], 'blocks': {}, 'would_block': {},
+            'success_alerts': 0}
+
+    def test_summary_without_the_new_keys_shows_zero(self):
+        det = self.build()
+        text = det.format_summary(dict(self.BASE))
+        self.assertIn('Spray known network: 0 login(s) not alerted, '
+                      '0 failure(s) not counted', text)
+
+    def test_summary_with_the_new_keys_shows_the_numbers(self):
+        det = self.build()
+        text = det.format_summary(dict(self.BASE, network_logins=3,
+                                       network_skips=41))
+        self.assertIn('Spray known network: 3 login(s) not alerted, '
+                      '41 failure(s) not counted', text)
 
 
 # ----------------------------------------------------------------------

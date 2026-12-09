@@ -808,6 +808,27 @@ class GuardianDB:
         )
         return cursor.fetchone() is not None
 
+    def login_networks(self, username, lookback_seconds):
+        """The networks this username logged in from lately, as a set of
+        (asn, country) pairs.
+
+        The "owner network" test of the spray detector (v1.8.1): a phone on a
+        mobile carrier has a new address every few hours but stays in one
+        network, so the address alone makes its owner look like a stranger.
+        Rows without an ASN are left out; they prove nothing. The name is
+        compared case-insensitively, which no index serves: this is a scan,
+        and the detector caches the answer per name.
+        """
+        if not username:
+            return set()
+        cutoff = int(time.time()) - int(lookback_seconds)
+        cursor = self.conn.execute(
+            "SELECT DISTINCT geoip_asn, geoip_country FROM auth_sessions "
+            "WHERE timestamp > ? AND geoip_asn > 0 AND lower(username) = ?",
+            (cutoff, username.strip().lower())
+        )
+        return set((int(row[0]), row[1] or '') for row in cursor.fetchall())
+
     def last_known_asn(self, ip):
         """Best-effort ASN for an IP from data we already recorded.
 

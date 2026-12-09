@@ -13,7 +13,8 @@ that is enough to ask three questions the per-IP counters cannot:
 
 and a fourth that only alerts:
 
-    spray_success        a never-seen IP logged in to a sprayed mailbox
+    spray_success        a login to a sprayed mailbox from an IP and a network
+                         the mailbox has never logged in from
 
 THE DETECTOR BLOCKS IPS, NEVER MAILBOXES. Failed logins are written by the
 attacker; a rule that locked a mailbox on them would be a free denial of
@@ -23,9 +24,25 @@ except to READ the list of mailboxes that exist.
 An exempt failure counts for nothing, not even toward a mailbox's sprayed
 state: the whitelist (bypassed upstream, and re-checked here), an IP that
 authenticated anywhere lately, an IP that has logged in as THIS name within
-`known_ip_days`, and the "Guardian disabled this mailbox" echo. Anything that
-cannot be checked is treated as exempt, and the rules that need to know
-whether a name exists are skipped when the mailbox list is unavailable.
+`known_ip_days`, an IP in a network that has (below), and the "Guardian
+disabled this mailbox" echo. Anything that cannot be checked is treated as
+exempt, and the rules that need to know whether a name exists are skipped when
+the mailbox list is unavailable.
+
+KNOWN NETWORK (v1.8.1, `known_network`, needs GeoIP). The owner is recognised
+by network as well as by address: a network is an (ASN, country) pair, and it
+is known for a mailbox when the mailbox logged in from it within
+`known_ip_days`. A phone on a mobile carrier changes address every few hours
+and many customers share one carrier address, so the address alone made every
+owner a stranger (81 alerts in a week, none of them a stranger) and would have
+blocked a shared address on an owner's single typo. A failure from a known
+network counts for nothing, like one from a known IP; the per-IP mail
+thresholds still see it. That exemption is looked up only for a name the
+mailbox list confirms, so an invented name can never buy a scan of
+auth_sessions. The two paths fail in opposite directions on purpose:
+when the network cannot be told, a failure is judged on the address alone
+(GeoIP has no answer) or not counted (the lookup raised), and a login is
+alerted.
 
 `mode = observe` (the default) logs WOULD-BLOCK and counts per rule but never
 calls the blocker. State is memory only and bounded; losing it on restart
@@ -55,17 +72,20 @@ USER_EVENT_CAP = 2000        # most failures remembered per name
 ENFORCE_COOLDOWN = 300       # seconds before the same IP is acted on again
 CACHE_RETRY = 60             # seconds before a failed mailbox read is retried
 SUCCESS_ALERT_COOLDOWN = 86400
+NETWORK_CACHE = 3600         # seconds one name's login networks are remembered
 SUMMARY_NAMES = 10           # sprayed mailboxes named in the daily summary
 
 
 class SprayDetector:
     """See the module docstring. Fed by MailDetector and RoundcubeDetector."""
 
-    def __init__(self, config, blocker, db, mail_backend=None, whitelist=None):
+    def __init__(self, config, blocker, db, mail_backend=None, whitelist=None,
+                 geoip=None):
         self.blocker = blocker
         self.db = db
         self.mail_backend = mail_backend
         self.whitelist = whitelist
+        self.geoip = geoip
 
         def geti(key, default, minimum=1):
             return max(minimum, config.getint(SECTION, key, fallback=default))
@@ -88,6 +108,8 @@ class SprayDetector:
         self.require_full_address = config.getboolean(
             SECTION, 'require_full_address', fallback=False)
         self.known_ip_seconds = geti('known_ip_days', 90) * 86400
+        self.known_network = config.getboolean(
+            SECTION, 'known_network', fallback=True)
         self.cache_seconds = geti('mailbox_cache_seconds', 600)
         self.max_tracked = geti('max_tracked_users', 20000, minimum=100)
         self.trust_duration = config.getint(
@@ -98,24 +120,33 @@ class SprayDetector:
         self._ips = OrderedDict()       # ip -> [(ts, name, unknown)]
         self._sprayed = {}              # name -> ts of last qualifying failure
         self._actioned = {}             # ip -> ts it was last acted on
-        self._success_alerted = {}      # (name, ip) -> ts
+        self._success_alerted = {}      # (name, network or ip) -> ts
+        self._networks = OrderedDict()  # name -> [read at, set((asn, country))]
         self._cache = (0.0, None, None)  # (read at, addresses, local parts)
         self._counts = self._fresh_counts()
 
         if self.enabled:
+            if not self.known_network:
+                owner = 'IP only'
+            elif self._geoip_ready():
+                owner = 'IP or network'
+            else:
+                owner = 'IP only (known_network needs [geoip])'
             logger.info(
                 "Spray detection ENABLED mode={m} (target >={t} IPs/{w}s, "
-                "{i} IP-failures vs sprayed, {u} unknown, {d} names/{iw}s)".format(
+                "{i} IP-failures vs sprayed, {u} unknown, {d} names/{iw}s, "
+                "owner by {o})".format(
                     m=self.mode, t=self.user_ip_threshold, w=self.user_window,
                     i=self.sprayed_ip_threshold, u=self.nonexistent_threshold,
-                    d=self.ip_users_threshold, iw=self.ip_window))
+                    d=self.ip_users_threshold, iw=self.ip_window, o=owner))
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
     @staticmethod
     def _fresh_counts():
-        counts = {'blocks': {}, 'would': {}, 'success_alerts': 0}
+        counts = {'blocks': {}, 'would': {}, 'success_alerts': 0,
+                  'network_logins': 0, 'network_skips': 0}
         for rule in BLOCK_RULES:
             counts['blocks'][rule] = 0
             counts['would'][rule] = 0
@@ -153,6 +184,76 @@ class SprayDetector:
             logger.error("Spray exemption check failed for {ip}: {e}".format(ip=ip, e=e))
             return True
         return False
+
+    # -- known network (v1.8.1) -----------------------------------------
+    def _geoip_ready(self):
+        return self.geoip is not None and getattr(self.geoip, 'enabled', False)
+
+    def _geo(self, ip):
+        """{'net': (asn, country), 'org': name} for an address, or None when
+        the network cannot be told (feature off, no GeoIP, no ASN on record).
+        Raises what the resolver raises: the two callers fail differently."""
+        if not self.known_network or not self._geoip_ready():
+            return None
+        geo = self.geoip.lookup(ip) or {}
+        asn = int(geo.get('asn', 0) or 0)
+        if asn <= 0:
+            return None
+        return {'net': (asn, geo.get('country') or ''),
+                'org': geo.get('asn_org') or ''}
+
+    def _login_networks(self, name):
+        """A copy of the networks `name` logged in from within known_ip_days.
+        One table scan per name per NETWORK_CACHE; on_success keeps the cached
+        set current in between."""
+        now = time.time()
+        with self._lock:
+            entry = self._networks.get(name)
+            if entry is not None and now - entry[0] < NETWORK_CACHE:
+                self._networks.move_to_end(name)
+                return set(entry[1])
+        found = set(self.db.login_networks(name, self.known_ip_seconds))
+        with self._lock:
+            self._networks[name] = [now, found]
+            self._networks.move_to_end(name)
+            self._evict(self._networks)
+            return set(found)
+
+    def _network_exempt(self, ip, name):
+        """True when this failure comes from a network `name` logs in from, so
+        it must count for nothing. No answer from GeoIP is not an exemption
+        (the address rules decide, as before v1.8.1); an error is, like every
+        other exemption check that cannot run."""
+        try:
+            geo = self._geo(ip)
+            known = geo is not None and geo['net'] in self._login_networks(name)
+        except Exception as e:
+            logger.error("Spray network check failed for {ip}: {e}".format(ip=ip, e=e))
+            return True
+        if known:
+            with self._lock:
+                self._counts['network_skips'] += 1
+            logger.debug("Spray: failure from a known network not counted "
+                         "ip={ip} user={u!r} asn={a}".format(
+                             ip=ip, u=name, a=geo['net'][0]))
+        return known
+
+    def _learn_network(self, ip, name):
+        """Add the network of a login to the cached set for `name`, so the
+        cache never lags behind what record_auth() is about to store."""
+        with self._lock:
+            if name not in self._networks:
+                return
+        try:
+            geo = self._geo(ip)
+        except Exception:
+            return
+        if geo is None:
+            return
+        with self._lock:
+            entry = self._networks.get(name)
+            if entry is not None:
+                entry[1].add(geo['net'])
 
     def _mailboxes(self):
         """(addresses, local parts) of the mailboxes that exist, or (None, None).
@@ -231,6 +332,11 @@ class SprayDetector:
 
         state = self._mailbox_state(name)
         unknown = state is False
+        # Only for a name known to be a mailbox: the answer costs a table scan,
+        # and the name is the attacker's text. Without the mailbox list nothing
+        # is exempt by network (and nothing is "sprayed" either).
+        if state is True and self._network_exempt(ip, name):
+            return False
         now = time.time()
 
         with self._lock:
@@ -332,6 +438,12 @@ class SprayDetector:
         name = self.normalize(username)
         if not name or not ip or self._ignore_ip(ip):
             return
+        try:
+            self._check_success(ip, service, name)
+        finally:
+            self._learn_network(ip, name)
+
+    def _check_success(self, ip, service, name):
         now = time.time()
         with self._lock:
             sprayed_at = self._sprayed.get(name)
@@ -347,22 +459,58 @@ class SprayDetector:
             return
         if self.db.ip_has_login_as(ip, name, self.known_ip_seconds):
             return
+        # A new address in a network the mailbox already logs in from is a
+        # phone that moved, not a stranger. If the network cannot be told the
+        # login is judged on the address alone, so toward the alert.
+        geo = nets = None
+        try:
+            geo = self._geo(ip)
+            if geo is not None:
+                nets = self._login_networks(name)
+        except Exception as e:
+            logger.error("Spray network check failed for {ip}: {e}".format(ip=ip, e=e))
+            geo = nets = None
+        if geo is not None and geo['net'] in nets:
+            with self._lock:
+                self._counts['network_logins'] += 1
+            logger.info("SPRAY-KNOWN-NETWORK ip={ip} service={s} user={u!r} "
+                        "asn={a}".format(ip=ip, s=service, u=name, a=geo['net'][0]))
+            return
         with self._lock:
-            key = (name, ip)
+            key = (name, geo['net'] if geo is not None else ip)
             if now - self._success_alerted.get(key, 0) < SUCCESS_ALERT_COOLDOWN:
                 return
             self._success_alerted[key] = now
             self._counts['success_alerts'] += 1
         logger.warning("SPRAY-SUCCESS ip={ip} service={s} user={u!r}".format(
             ip=ip, s=service, u=name))
+        if geo is None:
+            origin = "IP: <code>{ip}</code> ({s}) has never logged in as it before.".format(
+                ip=html.escape(ip), s=html.escape(service))
+        else:
+            asn, country = geo['net']
+            days = max(1, self.known_ip_seconds // 86400)
+            origin = (
+                "IP: <code>{ip}</code> ({s}), {org} (AS{asn}{c}).\n"
+                "The mailbox has not logged in from that network in the last "
+                "{d} days"
+            ).format(ip=html.escape(ip), s=html.escape(service),
+                     org=html.escape(geo['org'] or 'unknown network'), asn=asn,
+                     c=(', ' + html.escape(country)) if country else '', d=days)
+            if not country:
+                origin += "."
+            elif country in set(c for _a, c in nets):
+                origin += "; it does log in from {c}.".format(c=html.escape(country))
+            else:
+                origin += ", and never from {c}.".format(c=html.escape(country))
         msg = (
             "\U0001F6A8 <b>WP-Guardian - login to a SPRAYED mailbox</b>\n"
             "Mailbox: <code>{u}</code>\n"
-            "IP: <code>{ip}</code> ({s}) has never logged in as it before.\n"
+            "{o}\n"
             "The mailbox is under a password spray ({n} IPs failed against it "
             "within {h}h). Check that this is the owner; if not, reset the "
             "password. Guardian did NOT lock the mailbox."
-        ).format(u=html.escape(name), ip=html.escape(ip), s=html.escape(service),
+        ).format(u=html.escape(name), o=origin,
                  n=distinct_ips, h=max(1, self.user_window // 3600))
         try:
             self.blocker.telegram.send(msg, priority='HIGH')
@@ -393,6 +541,9 @@ class SprayDetector:
             for key in [k for k, ts in self._success_alerted.items()
                         if now - ts > SUCCESS_ALERT_COOLDOWN]:
                 del self._success_alerted[key]
+            for name in [n for n, entry in self._networks.items()
+                         if now - entry[0] > NETWORK_CACHE]:
+                del self._networks[name]
 
     def summary(self, reset=True):
         """Counts for the daily summary; None when the detector is off."""
@@ -408,6 +559,8 @@ class SprayDetector:
                 'blocks': dict(self._counts['blocks']),
                 'would_block': dict(self._counts['would']),
                 'success_alerts': self._counts['success_alerts'],
+                'network_logins': self._counts['network_logins'],
+                'network_skips': self._counts['network_skips'],
             }
             if reset:
                 self._counts = self._fresh_counts()
@@ -429,6 +582,9 @@ class SprayDetector:
         return (
             "Spray ({m}): {c} sprayed mailbox(es){s}\n"
             "Spray {l} (distinct IPs): {p}\n"
-            "Spray success alerts: {a}"
+            "Spray success alerts: {a}\n"
+            "Spray known network: {k} login(s) not alerted, "
+            "{f} failure(s) not counted"
         ).format(m=data['mode'], c=len(names), s=(': ' + shown) if names else '',
-                 l=label, p=per_rule, a=data['success_alerts'])
+                 l=label, p=per_rule, a=data['success_alerts'],
+                 k=data.get('network_logins', 0), f=data.get('network_skips', 0))

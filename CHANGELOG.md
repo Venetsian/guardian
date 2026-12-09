@@ -1,5 +1,72 @@
 # WP-Guardian Changelog
 
+## v1.8.1 — the spray detector recognises a mailbox's owner by network, not only by address (2026-12-09)
+
+Tuning release for the v1.8.0 mail password-spray detector; no schema change,
+no migration. Needs `[geoip]` enabled to have any effect.
+
+### Why
+
+One week of v1.8.0 in `observe` mode on the production mail host:
+
+- 81 `spray_success` alerts ("login to a SPRAYED mailbox") on 9 mailboxes,
+  every one from a different IP. 79 came from a network the mailbox had
+  already logged in from (two mobile carriers accounted for 59), 2 from a new
+  network in a known country, none from a new country. A phone on a carrier
+  gets a new address every few hours, so "never seen this IP" made every owner
+  look like a stranger.
+- 4,591 IPs would have been blocked. Only 3 of them had ever logged in, all 3
+  failed against one mailbox, and two were shared mobile-carrier addresses that
+  other customers' mailboxes also log in from. With `sprayed_ip_threshold = 1`
+  enforce mode would have blocked a shared carrier address on what looks like
+  an owner's device with an old password.
+
+### Known network
+
+A network is an (ASN, country) pair. It is *known* for a mailbox when that
+mailbox logged in from it within `known_ip_days` (90).
+
+- **`spray_success`** no longer fires for a new IP inside a known network
+  (logged as `SPRAY-KNOWN-NETWORK ip=... service=... user=... asn=...`, INFO).
+  When it does fire it names the network (organisation, AS number, country)
+  and says whether the country is new for the mailbox too. One alert per
+  (mailbox, network) per 24 h instead of per IP.
+- **The blocking rules** treat a failed login against a mailbox from a known
+  network like a failure from a known IP: it counts for nothing, not toward
+  `spray_target`, `spray_multi_user`, nor toward the mailbox's "sprayed" state.
+  The ordinary per-IP mail thresholds still apply to that address.
+- **Fail directions are deliberately opposite.** On the failure path a network
+  check that raises counts as exempt (toward no block). On the success path a
+  check that cannot run falls back to the address rule (toward the alert).
+  Without GeoIP, or when GeoIP has no ASN for an address, the detector judges
+  on the address alone, exactly as v1.8.0 did.
+- **Trade-off, stated plainly:** an attacker inside the same ASN and country as
+  the owner is not counted by the spray rules for that mailbox (the per-IP
+  thresholds still apply). The new daily-summary line is there to watch that.
+- **Cost:** one scan of `auth_sessions` per mailbox per hour at most (cached
+  in memory per name, bounded by `max_tracked_users`, kept current on every
+  login), and only for names that are mailboxes. No index is added.
+- Unchanged: the detector still never locks a mailbox, and `mode` still
+  defaults to `observe`.
+- The daily summary gains `Spray known network: N login(s) not alerted, M
+  failure(s) not counted`.
+
+### New config
+
+- `[spray_detection] known_network = true` (default `true` in code, so an
+  existing install gets it on restart; `false` returns to address-only).
+
+### Upgrading
+
+`git pull && sudo bash update.sh`, restart. No config change needed;
+`known_network = false` restores v1.8.0 behaviour.
+
+### Files changed
+
+`detectors/spray.py`, `modules/database.py` (`login_networks()`),
+`wp-guardian.py`, `tests/test_spray.py`, `wp-guardian.conf.example`,
+`README.md`, `CHANGELOG.md`, `VERSION`.
+
 ## v1.8.0 — a distributed password spray is now visible, and a mailbox lock no longer bounces mail (2026-12-02)
 
 Feature release; one opt-in detector, one opt-in mailbox mode, two fixes.

@@ -375,7 +375,7 @@ Off by default. It reads the account name from every failed login (Postfix `sasl
 | `spray_unknown_user` | an IP has `nonexistent_user_threshold` (2) failures against names that are not mailboxes here |
 | `spray_multi_user` | an IP fails against `ip_distinct_users_threshold` (3) different names in `ip_window` |
 | `spray_target` | an IP has `sprayed_ip_threshold` failures against a **sprayed** mailbox (one that `user_distinct_ips_threshold` (10) different IPs failed against within `user_window`) |
-| `spray_success` | alert only: a never-seen IP logged in to a sprayed mailbox. Immediate, cannot be muted |
+| `spray_success` | alert only: a login to a sprayed mailbox from an IP **and** a network (ASN + country) the mailbox has not logged in from within `known_ip_days`. Names the network; one alert per mailbox and network per 24 h. Immediate, cannot be muted |
 
 ```ini
 [spray_detection]
@@ -383,11 +383,13 @@ enabled = true
 mode = observe                    # observe: log WOULD-BLOCK + count, never block; then enforce
 sprayed_ip_threshold = 2          # 1 = block on the first failure against a sprayed mailbox
 require_full_address = false      # true when every login on this host is a full address
+known_network = true              # v1.8.1: the owner's network counts as the owner (needs [geoip]); false = address only
 ```
 
 - **Hosts under a real spray use `sprayed_ip_threshold = 1`.** The public default is 2 (gentler): an owner's brand-new device with a typo is not blocked on its first failure, and the other two rules carry more of the load.
 - **It never locks or disables a mailbox.** Failed logins are written by the attacker; a rule that locked on them would be a free denial of service against your own customers.
-- **Exempt before counting:** whitelisted IPs, an IP that logged in anywhere within `mail_trust_duration`, an IP that logged in as *this* name within `known_ip_days`, and the mailbox Guardian itself disabled. An exempt failure counts for nothing, not even toward "sprayed".
+- **Exempt before counting:** whitelisted IPs, an IP that logged in anywhere within `mail_trust_duration`, an IP that logged in as *this* name within `known_ip_days`, an IP in a known network (below), and the mailbox Guardian itself disabled. An exempt failure counts for nothing, not even toward "sprayed".
+- **Known network (v1.8.1+):** the owner is recognised by network as well as by address. A network is an (ASN, country) pair, known for a mailbox when it logged in from it within `known_ip_days`; a phone on a mobile carrier changes address every few hours but not network. A failure from a known network counts for nothing (the per-IP mail thresholds still apply to that address), and a new IP inside one raises no `spray_success`. Needs `[geoip]` enabled; without GeoIP, or with no ASN for an address, the address alone decides. The failure exemption is looked up only for names the mailbox list confirms, so an invented name never costs a database scan. Trade-off: an attacker in the owner's own ASN and country is not counted by the spray rules for that mailbox; the daily summary line `Spray known network` shows how often it applied. `known_network = false` restores address-only.
 - **No mailbox list, no existence rules.** `spray_unknown_user` (except for names without `@` under `require_full_address`) and `spray_target` need to know which names exist; they read the list through `[mail_backend]` (a `SELECT` on the email column) and are skipped when it is not configured or the read fails. `spray_multi_user` works without it.
 - **Observe first.** `WOULD-BLOCK ip=... rule=...` goes to the log and the per-rule counts, plus the sprayed mailboxes, go into the daily Telegram summary. `spray_unknown_user`, `spray_multi_user` and `spray_target` default to `digest` in `/verbosity`.
 
